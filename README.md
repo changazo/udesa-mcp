@@ -41,7 +41,7 @@ Cada resultado trae procedencia, cobertura y advertencias. Un error nunca se pre
 - No hay aprobación fuera del chat (ADR-061). Para R3 y R4 decide el humano: el agente le plantea la acción y sólo ejecuta con su aprobación, o el servidor se la pregunta por elicitación (ADR-118).
 - Notificaciones a participantes permitidas (`allow_participant_notifications: true`, ADR-130). Publicar o responder en Avisos (suscripción forzada) de un curso real y mandar un mensaje privado son R3: el agente te pide aprobación antes. Las calificaciones de tareas y foros solicitan aviso por defecto; se puede desactivar por plan. Con `false`, sólo se notifica a las cuentas de prueba de tu sandbox (`notifiable_user_ids`, ADR-115 y 120). El perfil publicado trae esa lista y la del sandbox vacías: se completan con los tuyos ([PROCESOS.md](docs/PROCESOS.md#escrituras)).
 
-**Sesión web automática** (método recomendado en la PC desde ADR-142; ADR-088 y ADR-127). El MCP local y el remoto inician sesión en la web solos, con la contraseña guardada y un dispositivo de confianza de 28 días (el MFA por correo se pide sólo al activarlo o renovarlo). En la PC, la confianza se renueva con un panel local en el navegador (`auth web panel`) o desde la terminal; importar la cookie `MoodleSession` queda como respaldo. En el remoto, la renovación es desde el navegador, en el panel privado `/admin/conexion`: el código del correo se escribe ahí, nunca en el chat (ADR-141).
+**Sesión web automática** (método recomendado en la PC desde ADR-142; ADR-088 y ADR-127). El MCP local y el remoto inician sesión en la web solos, con la contraseña guardada y un dispositivo de confianza de 28 días (el MFA por correo se pide sólo al activarlo o renovarlo). En la PC, el estado y la renovación se manejan desde el panel local (`panel` o `auth web panel`) o desde la terminal; importar la cookie `MoodleSession` queda como respaldo. En el remoto, la renovación es desde el navegador, en el panel privado `/admin/conexion`: el código del correo se escribe ahí, nunca en el chat (ADR-141). Ante fallos de conexión, tanto los paneles como `campus_get_status` aplican una precedencia única (ADR-144): si falla el token REST, guían paso a paso su recuperación antes de ofrecer renovación web.
 
 ## Cómo funciona
 
@@ -90,7 +90,8 @@ node build/cli.js diagnose      --profile udesa-docente [--appsitecheck]
 node build/cli.js serve         --profile udesa-docente                   # lo inicia el cliente MCP (sólo lectura)
 node build/cli.js serve-full    --profile docente-completo                # lecturas + escrituras; exige CAMPUS_WRITE_ENABLED=true
 node build/cli.js auth logout   --profile udesa-docente --local           # borra local; NO revoca en Moodle
-node build/cli.js auth web panel --profile udesa-docente                  # panel de conexión de esta PC (127.0.0.1): renovar la confianza con el código
+node build/cli.js panel          --profile udesa-docente                  # panel local de conexión de esta PC (atajo de auth web panel; 127.0.0.1)
+node build/cli.js auth web panel --profile udesa-docente                  # mismo panel local: estado por capas, pasos de recuperación y renovación con código
 node build/cli.js auth web import --profile udesa-docente [--clipboard]   # respaldo: cookie MoodleSession (entrada oculta o portapapeles)
 node build/cli.js auth web status --profile udesa-docente [--verify]      # --verify también mide el límite de inactividad
 node build/cli.js auth web keepalive [install|uninstall|status] --profile udesa-docente   # mantener viva la sesión web

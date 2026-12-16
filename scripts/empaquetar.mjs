@@ -21,7 +21,8 @@ const stage = join(out, name);
 // Plataformas con Node >= 22 que se distribuyen. FreeBSD, ARM de 32 bits, riscv e ia32 quedan fuera.
 const KEYRING_TARGETS = ["win32-x64-msvc", "win32-arm64-msvc", "darwin-x64", "darwin-arm64", "linux-x64-gnu", "linux-arm64-gnu", "linux-x64-musl", "linux-arm64-musl"];
 // Lo que no hace falta para usarlo localmente (código fuente, pruebas, remoto en Vercel, laboratorio).
-const DROP = ["src", "tests", "api", "lab", "public", "assets", "schemas", "vercel.json", "vitest.config.ts", "tsconfig.json", ".gitignore", ".vercelignore"];
+// De public/ se conservan logo.png, favicon.png y apple-touch-icon.png para el panel local (ADR-144).
+const DROP = ["src", "tests", "api", "lab", "public/social.png", "public/robots.txt", "assets", "schemas", "vercel.json", "vitest.config.ts", "tsconfig.json", ".gitignore", ".vercelignore"];
 
 const isWin = process.platform === "win32";
 // En Windows, el tar del sistema (bsdtar): el GNU tar de Git Bash toma «C:» como un host remoto y no arma zip.

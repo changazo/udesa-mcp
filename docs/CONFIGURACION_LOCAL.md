@@ -22,7 +22,7 @@ node build/cli.js auth login --profile udesa-docente --method native
 
 - Pide usuario (visible) y contraseña (sin eco). No acepta credenciales por argumentos, pipe ni variables de entorno.
 - Envía un único POST a `https://campusvirtual.udesa.edu.ar/login/token.php` con `service=moodle_mobile_app`. Sin reintentos.
-- Valida el token con `core_webservice_get_site_info` (sitio y `userid`) y recién ahí lo guarda en el **Administrador de credenciales de Windows** (entrada `udesa-campus-mcp`). La contraseña no se guarda, salvo que actives el login web automático (opcional y no recomendado: ADR-088).
+- Valida el token con `core_webservice_get_site_info` (sitio y `userid`) y recién ahí lo guarda en el **Administrador de credenciales de Windows** (entrada `udesa-campus-mcp`). La contraseña no se guarda, salvo que actives el login web automático (método recomendado para la sesión web en la PC: ADR-142).
 - Si el almacén seguro no responde, aborta **antes** de pedir la contraseña: no hay fallback a texto plano.
 
 Nunca pegues contraseñas, tokens ni URLs de retorno en el chat con el agente.
@@ -127,7 +127,7 @@ Algunas lecturas (estructura de cuestionarios, preguntas, reportes, historial de
 node build/cli.js auth web autologin enable --profile udesa-docente
 ```
 
-Después agregá `CAMPUS_WEB_AUTOLOGIN=true` a la entrada del cliente MCP (segunda llave) y abrí una sesión nueva. La confianza del dispositivo se renueva con el panel de esta PC (`auth web panel`). Paso a paso: [PROCESOS.md](PROCESOS.md#login-web-automático-en-la-pc-recomendado).
+Después agregá `CAMPUS_WEB_AUTOLOGIN=true` a la entrada del cliente MCP (segunda llave) y abrí una sesión nueva. El estado de la conexión y la renovación de la confianza se manejan desde el panel de esta PC (`panel` o `auth web panel`). Paso a paso: [PROCESOS.md](PROCESOS.md#login-web-automático-en-la-pc-recomendado).
 
 **Respaldo: importar la cookie `MoodleSession`** de tu navegador, para quien no quiere guardar la contraseña.
 

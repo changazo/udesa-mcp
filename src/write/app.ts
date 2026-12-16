@@ -123,6 +123,7 @@ export interface WriteAppDeps {
     /** User-Agent de las peticiones web (ADR-121). */
     webUserAgent?: string;
     loginHint?: string;
+    loginRecovery?: Record<string, unknown>;
     /** Almacén de escritura (por defecto, archivos en `location`; en remoto, KV). */
     store?: WriteStore;
     /** Modo remoto (W5): aprobación por página web, techo de riesgo y sin archivos locales. */
@@ -147,6 +148,7 @@ export function createWriteApp(deps: WriteAppDeps) {
         webAuthError: deps.webAuthError,
         webUserAgent: deps.webUserAgent,
         loginHint: deps.loginHint,
+        loginRecovery: deps.loginRecovery,
         downloadDir: deps.downloadDir ?? null,
         renderer: deps.renderer ?? null,
         downloadLinks: deps.downloadLinks ?? null,
@@ -157,6 +159,8 @@ export function createWriteApp(deps: WriteAppDeps) {
         logger: deps.logger,
         timeoutMs: deps.profile.read_profile.limits.http_timeout_seconds * 1000,
         fetch: deps.fetch,
+        loginHint: deps.loginHint,
+        loginRecovery: deps.loginRecovery,
     });
     const store: WriteStore = deps.store ?? new FileWriteStore(deps.location);
     const signer = new PlanSigner(deps.secrets, signingAccount(deps.profile.profile_id));

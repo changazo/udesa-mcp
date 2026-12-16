@@ -20,6 +20,7 @@ import { LocalConnection } from "./web/local-connection.js";
 import { windowsCodePrompt } from "./web/code-prompt.js";
 import type { SessionManager } from "./session/session-manager.js";
 import { pushWebSessionRefusal, remoteAutologinCommand } from "./cli/remote-autologin.js";
+import { remotePushTokenCommand } from "./cli/remote-push-token.js";
 import { loadProfile, type Profile } from "./config/profile.js";
 import { CampusError, toPublicError } from "./errors.js";
 import { defaultStateDir, FileMetadataStore } from "./session/metadata.js";
@@ -46,7 +47,8 @@ Uso:
   campus profile check --profile <id>
   campus auth copy    --profile <destino> --from <origen>   # reutiliza el token del keyring sin pedir contraseña
   campus auth handler install|uninstall|status [--scheme udesacampusmcp]   # retorno automático del login con Google (Windows)
-  campus auth web panel --profile <id> [--no-open]   # panel de conexión de esta PC (127.0.0.1): renovar la confianza con el código del correo (ADR-142)
+  campus panel        --profile <id> [--no-open]   # abre el panel local de conexión de esta PC (atajo de auth web panel)
+  campus auth web panel --profile <id> [--no-open]   # panel de conexión de esta PC (127.0.0.1): estado y renovación con código del correo (ADR-142)
   campus auth web import --profile <id> [--clipboard] [--open]   # respaldo: cookie MoodleSession del navegador (entrada oculta, stdin o portapapeles)
   campus auth web status --profile <id> [--verify]   # con --verify: renueva y mide el límite de inactividad
   campus auth web keepalive --profile <id> [--quiet]   # mantiene viva la sesión web (una lectura de identidad)
@@ -57,7 +59,7 @@ Uso:
 Servidor remoto privado (Vercel, ver docs/REMOTO_VERCEL.md):
   campus remote configure  --profile <id> --base-url <https://…> --github-client-id <id> --github-user-id <n>
   campus remote init-secret --profile <id>      # genera OAUTH_SIGNING_SECRET (rotarlo revoca todos los tokens)
-  campus remote push-token  --profile <id>      # copia el token Moodle del keyring al proyecto Vercel
+  campus remote push-token  --profile <id> [--redeploy] [--deploy-only] [--base-url <https://…>]   # valida y sube el token Moodle a Vercel (con estados y chequeo de fuente)
   campus remote autologin renew --profile <id> [--redeploy] [--base-url <https://…>] [--min-epoch <n>]   # recuperación desde la PC (ADR-141): un login con código, publica CAMPUS_WEB_BOOTSTRAP; verificá en /admin/conexion
   campus remote autologin enable --profile <id>    # nombre anterior de renew (sin desplegar)
   campus remote autologin disable --profile <id> [--redeploy]   # publica el sobre disabled y CAMPUS_WEB_AUTOLOGIN=false
@@ -109,6 +111,7 @@ async function main(argv: string[]): Promise<number> {
             quiet: { type: "boolean" },
             since: { type: "string" },
             redeploy: { type: "boolean" },
+            "deploy-only": { type: "boolean" },
             "min-epoch": { type: "string" },
             help: { type: "boolean", short: "h" },
         },
@@ -183,6 +186,8 @@ async function main(argv: string[]): Promise<number> {
             out(r.removed_token ? "Token y metadata locales borrados. El token NO fue revocado en Moodle." : "No había token local para este perfil. Metadata local limpiada.");
             return 0;
         }
+        case "panel":
+            return webPanel(local, profile, { noOpen: !!values["no-open"] });
         case "auth web":
             return authWeb(arg, app, local, metadata, profile, { verify: !!values.verify, local: !!values.local, quiet: !!values.quiet, every: values.every, action: positionals[3], profileFile: values["profile-file"], clipboard: !!values.clipboard, open: !!values.open, noOpen: !!values["no-open"] });
         case "diagnose":
@@ -217,15 +222,15 @@ async function main(argv: string[]): Promise<number> {
             out("OAUTH_SIGNING_SECRET generado y cargado como sensible (no se muestra). Rotarlo invalida todas las conexiones existentes. Aplicalo con: vercel --prod");
             return 0;
         }
-        case "remote push-token": {
-            // Se valida contra Moodle antes de copiarlo: no se sube un token vencido.
-            const site = await app.session.verify();
-            const token = await app.session.getToken();
-            await vercelEnvAdd("CAMPUS_MOODLE_TOKEN", token, { sensitive: true });
-            await vercelEnvAdd("CAMPUS_EXPECTED_USERID", String(site.info.userid), { sensitive: false });
-            out("Token Moodle validado y cargado como variable sensible (no se muestra), junto con CAMPUS_EXPECTED_USERID. Aplicalo con: vercel --prod");
-            return 0;
-        }
+        case "remote push-token":
+            if (arg) {
+                err(`Subcomando inesperado «${arg}». Uso: ${cliCommand()} remote push-token --profile <id> [--redeploy|--deploy-only] [--base-url https://<dominio>]`);
+                return 2;
+            }
+            return remotePushTokenCommand(
+                { profile, app, metadata },
+                { redeploy: !!values.redeploy, deployOnly: !!values["deploy-only"], baseUrl: values["base-url"] },
+            );
         case "remote autologin":
             return remoteAutologinCommand(arg, { profile, app, secrets: new KeyringSecretStore(), metadata, logger }, { redeploy: !!values.redeploy, baseUrl: values["base-url"], minEpoch: values["min-epoch"] });
         case "remote push-web-session":

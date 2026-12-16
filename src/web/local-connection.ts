@@ -199,7 +199,7 @@ export class LocalConnection {
      */
     async wire(web: WebTransport, target: { webAutoLoginStatus?: (() => Promise<Record<string, unknown>>) | null; connection?: ConnectionStatusDeps | null }): Promise<boolean> {
         const svc = await this.service();
-        target.connection = { status: () => svc.publicStatus(), probeWeb: () => svc.probeWeb(), diagnose: () => svc.diagnose() };
+        target.connection = { status: () => svc.publicStatus(), probeWeb: () => svc.probeWeb(), probeApi: () => svc.probeApi(), actionFor: (r) => svc.action(r), diagnose: () => svc.diagnose() };
         if (svc.config.mode !== "enabled") {
             if (this.loginCache && !this.secondKeyOn()) this.o.logger.log("warn", "web_autologin_second_key_missing", { profile_id: this.profileId });
             return false;

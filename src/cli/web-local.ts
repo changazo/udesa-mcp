@@ -89,7 +89,8 @@ export async function webPanel(conn: LocalConnection, profile: Pick<Profile, "pr
     const panel = await startLocalPanel({ service: svc, cli: cliCommand(), profileId: profile.profile_id });
     out("Panel de conexión de esta PC (sólo responde en este equipo; se cierra solo al terminar o a los 15 minutos sin uso):");
     out(panel.url);
-    out("No compartas este enlace: es la llave del panel mientras está abierto. Ctrl+C lo cierra.");
+    out("No compartas este enlace: es la llave del panel mientras está abierto.");
+    out("Esta terminal mantiene el panel encendido (Ctrl+C lo cierra). Si necesitás correr otro comando (p. ej. auth login), abrí una segunda pestaña o ventana de terminal.");
     if (!o.noOpen) (o.openUrl ?? openInBrowser)(panel.url);
     process.once("SIGINT", () => panel.close());
     const r = await panel.done;

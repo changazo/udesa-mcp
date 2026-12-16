@@ -25,6 +25,7 @@ export interface AppDeps {
     fetch?: FetchLike;
     now?: () => Date;
     loginHint?: string;
+    loginRecovery?: Record<string, unknown>;
     /** Sesión web (cookies) independiente del token móvil; sin ella sólo funcionan las lecturas REST. */
     webSource?: WebSessionSource;
     /** Cómo renovar la sesión web en este modo (local: CLI; remoto: configuración). */

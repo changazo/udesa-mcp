@@ -1,10 +1,13 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { handlePanel, type FormClaims, type PanelEnv, type PanelUi } from "../remote/connection-handler.js";
+import { join } from "node:path";
+import { packageRoot } from "../config/profile.js";
+import { handlePanel, type FormClaims, type HtmlOpts, type PanelEnv, type PanelUi } from "../remote/connection-handler.js";
 import type { ConnectionReason } from "../remote/connection-contracts.js";
 import type { ConnectionService, RenewalOutcome } from "../remote/connection-service.js";
-import { esc, page } from "../remote/page.js";
+import { esc, page, REPO_URL } from "../remote/page.js";
 
 /**
  * Panel de conexión de esta PC (ADR-142): el mismo panel que el remoto, servido por la CLI del humano
@@ -65,6 +68,7 @@ export function localPanelEnv(o: { secret: string; port: number; cli: string; pr
     const path = `/${o.secret}/conexion`;
     const cmd = (rest: string) => `<code>${esc(`${o.cli} ${rest} --profile ${o.profileId}`)}</code>`;
     return {
+        mode: "local",
         path,
         origin: `http://127.0.0.1:${o.port}`,
         bindCookie: "campus_local_connection",
@@ -81,13 +85,12 @@ export function localPanelEnv(o: { secret: string; port: number; cli: string; pr
         ownerOf: async () => "local",
         login: async () => new Response("No encontrado", { status: 404 }),
         title: "Conexión con el Campus · esta PC",
+        setupGuideUrl: `${REPO_URL}/blob/main/docs/CONFIGURACION_LOCAL.md`,
         texts: {
             noKv: "<p>El estado de la conexión de esta PC no está disponible.</p>",
-            unresolvable: (r: ConnectionReason) =>
-                r === "api_token_invalid" || r === "identity_mismatch"
-                    ? `<p>Desde el panel no se puede resolver: renová el token en tu terminal con ${cmd("auth login")}.</p>`
-                    : `<p>Desde el panel no se puede resolver: volvé a activar el login automático en tu terminal con ${cmd("auth web autologin enable")} (pide la contraseña sólo ahí).</p>`,
-            noAutologin: `<p>Esta PC no tiene el login web automático configurado, así que el panel no puede renovar nada. Es el método recomendado: activalo en tu terminal con ${cmd("auth web autologin enable")} (la contraseña se escribe sólo ahí, nunca en esta página ni en el chat).</p><p>Respaldo: importar la cookie <code>MoodleSession</code> del navegador con ${cmd("auth web import")} y <code>--clipboard</code>.</p>`,
+            unresolvable: (_r: ConnectionReason) =>
+                `<p>Desde el panel no se puede resolver: abrí otra pestaña o ventana de terminal y volvé a activar el login automático con ${cmd("auth web autologin enable")} (pide la contraseña sólo ahí). No se revocó ninguna sesión útil.</p>`,
+            noAutologin: `<p>Esta PC no tiene el login web automático configurado, así que el panel no puede renovar nada. Es el método recomendado: abrí otra pestaña o ventana de terminal y activalo con ${cmd("auth web autologin enable")} (la contraseña se escribe sólo ahí, nunca en esta página ni en el chat).</p><p>Respaldo: importar la cookie <code>MoodleSession</code> del navegador con ${cmd("auth web import")} y <code>--clipboard</code>.</p>`,
             startNote: "Al pulsar, este equipo inicia sesión en el Campus y el Campus te manda un código al correo.",
             footer: "Este panel sólo responde en esta PC y se cierra solo al terminar o después de 15 minutos sin uso. Nada de lo que hagas acá cambia el freno, los límites ni las aprobaciones de escrituras.",
         },
@@ -95,15 +98,34 @@ export function localPanelEnv(o: { secret: string; port: number; cli: string; pr
     };
 }
 
-const SECURITY_HEADERS: Record<string, string> = {
-    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-    "x-frame-options": "DENY",
-    "x-content-type-options": "nosniff",
-    "cache-control": "no-store",
-};
+const LOCAL_ASSETS = new Set(["/logo.png", "/favicon.png", "/apple-touch-icon.png"]);
+
+function localAsset(pathname: string): Response | null {
+    if (!LOCAL_ASSETS.has(pathname)) return null;
+    const file = join(packageRoot(), "public", pathname.slice(1));
+    if (!existsSync(file)) return null;
+    return new Response(readFileSync(file), {
+        status: 200,
+        headers: {
+            "content-type": "image/png",
+            "x-content-type-options": "nosniff",
+            "cache-control": "private, max-age=300",
+        },
+    });
+}
+
+function securityHeaders(scriptNonce?: string): Record<string, string> {
+    const scriptSrc = scriptNonce ? `; script-src 'nonce-${scriptNonce}'` : "";
+    return {
+        "content-security-policy": `default-src 'none'; img-src 'self'; style-src 'unsafe-inline'${scriptSrc}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+        "x-frame-options": "DENY",
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+    };
+}
 
 export const localPanelUi: PanelUi = {
-    html: (body, status = 200) => new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8", "referrer-policy": "same-origin", ...SECURITY_HEADERS } }),
+    html: (body, status = 200, opts?: HtmlOpts) => new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8", "referrer-policy": "same-origin", ...securityHeaders(opts?.scriptNonce) } }),
     page: (title, body) => page(title, body),
     esc,
     readBody: (req) => req.text(),
@@ -155,7 +177,6 @@ export async function startLocalPanel(o: LocalPanelOptions): Promise<LocalPanel>
     };
     let env: PanelEnv;
     server = createServer(async (req, res) => {
-        touchIdle();
         try {
             const port = (server.address() as AddressInfo).port;
             // Host exacto: un nombre que resuelve a 127.0.0.1 (DNS rebinding) no llega al panel.
@@ -164,11 +185,20 @@ export async function startLocalPanel(o: LocalPanelOptions): Promise<LocalPanel>
                 return writeResponse(res, localPanelUi.html(page("No encontrado", "<p>Esta dirección no existe.</p>"), 421));
             }
             const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+            if (req.method === "GET") {
+                const asset = localAsset(url.pathname);
+                if (asset) return writeResponse(res, asset);
+            }
             if (url.pathname !== env.path && !url.pathname.startsWith(`${env.path}/`)) return writeResponse(res, localPanelUi.html(page("No encontrado", "<p>Esta dirección no existe.</p>"), 404));
+            // Sólo extender el vencimiento por inactividad tras comprobar Host y ruta secreta válidos.
+            touchIdle();
             const body = req.method === "POST" ? await readBody(req) : null;
             if (req.method === "POST" && body === null) return writeResponse(res, localPanelUi.html(page("No se cambió nada", "<p>Formulario demasiado grande.</p>"), 413));
             const headers = new Headers();
-            for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers.set(k, v);
+            for (const [k, v] of Object.entries(req.headers)) {
+                if (typeof v === "string") headers.set(k, v);
+                else if (Array.isArray(v)) headers.set(k, v.join(", "));
+            }
             const request = new Request(url, { method: req.method, headers, ...(body ? { body: new Uint8Array(body) } : {}) });
             const response = await handlePanel(request, url.pathname, env, o.service, { ...localPanelUi, log }, now);
             await writeResponse(res, response);

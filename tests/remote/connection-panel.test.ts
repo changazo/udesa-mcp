@@ -9,7 +9,7 @@ import { FakeLogin, LOGIN_PASSWORD, LOGIN_USER } from "../fixtures/fake-login.js
 /** ADR-141: panel privado /admin/conexion de punta a punta sobre el handler remoto. Todo sintético. */
 
 const BASE = "https://mcp.example.test";
-const OWNER_GH = "168579619";
+const OWNER_GH = "900001";
 const SECRET = randomBytes(32).toString("base64url");
 const CLAUDE_CB = "https://claude.ai/api/mcp/auth_callback";
 const TRUST_VALUE = "confianza-remota-sintetica";

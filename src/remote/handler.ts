@@ -10,6 +10,7 @@ import { EnvWebSessionSource, MemoryWebSessionSource, type WebSessionSource } fr
 import { WebTransport, webUserAgent } from "../web/transport.js";
 import { KvSecretBox, RemoteAutoLogin } from "./web-store.js";
 import { ConnectionService } from "./connection-service.js";
+import { mobileTokenRecoveryDetails, webAuthError } from "./connection-contracts.js";
 import { CONNECTION_PATH, connectionConfig, connectionStatusDeps, handleConnection } from "./connection-handler.js";
 import type { ConnectionStatusDeps } from "../mcp/server.js";
 import { createLogger, type Logger } from "../util/logger.js";
@@ -78,8 +79,6 @@ class RemoteWriteSecrets implements SecretStore {
 const DEFAULT_PROFILE_ID = "udesa-docente";
 const NONCE_COOKIE = "__Host-campus_flow";
 const MAX_BODY = 16 * 1024;
-const REMOTE_LOGIN_HINT =
-    "El token de Moodle del servidor remoto venció o fue revocado. En tu PC: login local (campus auth login), luego `campus remote push-token` y un nuevo deploy.";
 
 export function createRemoteHandler(deps: RemoteDeps = {}): (req: Request) => Promise<Response> {
     const logger = deps.logger ?? createLogger();
@@ -129,6 +128,9 @@ export function createRemoteHandler(deps: RemoteDeps = {}): (req: Request) => Pr
             identity: { site_url: profile.site_url, user_id: res.config.expectedMoodleUserId, validated_at: at },
             obtained_at: at,
         });
+        const loginHint = `El token de Moodle del servidor remoto venció o fue revocado. Abrí ${panelUrl} y seguí el instructivo paso a paso «Recuperar token de Moodle» (auth login → remote push-token → aplicar en producción → Verificar conexión).`;
+        const loginRecovery = mobileTokenRecoveryDetails({ mode: "remote", panelUrl });
+        const remoteWebAuthError = async (r: "session_missing" | "session_expired") => (conn ? conn.authError(r) : webAuthError("session_expired", panelUrl));
         const app = createApp({
             profile,
             secrets: new EnvSecretStore(res.config.moodleToken),
@@ -136,9 +138,11 @@ export function createRemoteHandler(deps: RemoteDeps = {}): (req: Request) => Pr
             logger,
             fetch: deps.fetch,
             now: deps.now,
-            loginHint: REMOTE_LOGIN_HINT,
+            loginHint,
+            loginRecovery,
             webSource,
             webRenewHint,
+            webAuthError: remoteWebAuthError,
             webUserAgent: webUserAgent("remoto"),
             downloadLinks: links,
         });
@@ -170,9 +174,11 @@ export function createRemoteHandler(deps: RemoteDeps = {}): (req: Request) => Pr
                     location: store.location,
                     fetch: deps.fetch,
                     now: deps.now,
-                    loginHint: REMOTE_LOGIN_HINT,
+                    loginHint,
+                    loginRecovery,
                     webSource,
                     webRenewHint,
+                    webAuthError: remoteWebAuthError,
                     webUserAgent: webUserAgent("remoto"),
                     store,
                     confirmer: new WebApprovalConfirmer(store),
@@ -206,7 +212,7 @@ export function createRemoteHandler(deps: RemoteDeps = {}): (req: Request) => Pr
         if (path === CONNECTION_PATH || path.startsWith(`${CONNECTION_PATH}/`)) {
             try {
                 return await handleConnection(req, path, s.cfg, s.signer, s.conn, {
-                    html: (body, status) => html(body, status),
+                    html: (body, status, opts) => html(body, status, [], opts?.scriptNonce),
                     page,
                     esc,
                     readBody,
@@ -728,15 +734,17 @@ const json = (data: unknown, status = 200) => new Response(JSON.stringify(data),
  * formulario de consentimiento (Chrome). Si GitHub ya autorizó la app, la cadena llega sin pausa
  * hasta el callback del cliente: por eso se permite además el origen de ESE callback.
  */
-function html(body: string, status = 200, extraFormAction: string[] = []) {
+function html(body: string, status = 200, extraFormAction: string[] = [], scriptNonce?: string) {
     const formAction = ["'self'", "https://github.com", ...extraFormAction].join(" ");
+    const scriptSrc = scriptNonce ? `; script-src 'nonce-${scriptNonce}'` : "";
     return noStore(
         new Response(body, {
             status,
             headers: {
                 "content-type": "text/html; charset=utf-8",
-                "content-security-policy": `default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
+                "content-security-policy": `default-src 'none'; img-src 'self'; style-src 'unsafe-inline'${scriptSrc}; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
                 "x-frame-options": "DENY",
+                "x-content-type-options": "nosniff",
                 "referrer-policy": "no-referrer",
             },
         }),

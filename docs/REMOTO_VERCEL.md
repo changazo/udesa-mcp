@@ -61,7 +61,7 @@ En la carpeta del checkout (`udesa-mcp`), después de `npm ci && npm run build`.
 6. **Secreto de GitHub** (vos): `vercel env add GITHUB_CLIENT_SECRET production --sensitive` y pegás el secret cuando lo pida.
 7. **Clave de firma:** `campus remote init-secret --profile udesa-docente`
 8. **Token de Moodle:** `campus remote push-token --profile udesa-docente`. Requiere el login local vigente.
-9. **Deploy con la configuración:** `vercel deploy --prod`. Verificá `https://<dominio>/health` → `{"ok":true,…}`.
+9. **Deploy con la configuración:** `vercel deploy --prod`. Verificá `https://<dominio>/health` → `{"ok":true,…}` (sólo confirma que las variables están cargadas; para validar la conexión real contra Moodle abrí `/admin/conexion` y pulsá **«Verificar conexión»**, o consultá `campus_get_status({verify: true, verify_web: true})`).
 10. **Conectar los clientes:** ver [CONECTAR_CLIENTES.md](CONECTAR_CLIENTES.md) (ChatGPT web, Codex, Claude Code, claude.ai, consulta de verificación y problemas conocidos).
 11. **Escrituras remotas y sesión web compartida (opcional):** en el proyecto de Vercel, *Storage → Marketplace → Upstash Redis* y conectalo al proyecto: crea `KV_REST_API_URL` y `KV_REST_API_TOKEN`. Después, `vercel env add CAMPUS_WRITE_ENABLED production` → `true` y `vercel deploy --prod`. Sin esto, `/mcp-completo` y `/mcp-escritura` responden 404, y la sesión web compartida y el login web automático remoto (ADR-127) no están disponibles: el KV es donde guardan la sesión, el estado y el candado.
 
@@ -73,7 +73,7 @@ La URL puede cargarse con o sin `/mcp`: el servidor atiende MCP en ambas rutas (
 
 Procedimientos paso a paso (renovar credenciales, publicar, incidentes): [PROCESOS.md](PROCESOS.md).
 
-- **Token de Moodle vencido:** las tools devuelven `AUTH_REQUIRED` con esta instrucción. Renovás el login local (`campus auth login --profile docente-lectura`), corrés `campus remote push-token --profile docente-lectura` y `vercel deploy --prod`.
+- **Token de Moodle vencido (`api_token_invalid`):** las tools devuelven `AUTH_REQUIRED` con `details.component = "mobile_token"` y enlace a `/admin/conexion`, y el panel abre el instructivo paso a paso **«Recuperar token de Moodle»** (sin ofrecer pedir código web mientras la API esté caída): `vercel whoami` (o `vercel login`) → `campus auth login --profile udesa-docente --method native` → `campus remote push-token --profile udesa-docente` → `campus remote push-token --profile udesa-docente --deploy-only` (comprueba la fuente en producción o reconstruye el despliegue activo por ID sin subir cambios locales del checkout) → **«Verificar conexión»** en `/admin/conexion`. Detalle de estados y diagnóstico de errores de Vercel en [PROCESOS.md](PROCESOS.md#renovar-el-token-móvil).
 - **Revocar todos los clientes conectados:** `campus remote init-secret --profile docente-lectura` + `vercel deploy --prod`. Cada cliente tendrá que volver a conectar. Para cortar sólo las escrituras: cambiar `CAMPUS_WRITE_TOKEN_VERSION` o quitar `CAMPUS_WRITE_ENABLED`, y redesplegar.
 - **Freno de escrituras (ADR-134):** tras tres fallos distintos en 15 minutos, el remoto pausa las escrituras 2 horas y después se recupera solo con una escritura de prueba. Para destrabarlo antes, abrí **`https://<tu-proyecto>.vercel.app/admin/escrituras`**: pide el login de GitHub del dueño (el mismo de la página de aprobación), muestra estado, motivo, hora de reapertura y fallos, y reanuda con un formulario que pide escribir REANUDAR (firmado, de un solo uso, 10 minutos). Sólo libera el freno, no el interruptor manual ni los límites del día, y queda en la auditoría del KV. No hace falta editar Upstash. El comando local `write resume` **no** afecta al remoto.
 - **Cortar todo:** borrar `CAMPUS_MOODLE_TOKEN` en Vercel, borrar la OAuth App de GitHub o pausar el proyecto.
@@ -127,5 +127,5 @@ Por defecto, el MCP apunta a la instancia pública del autor (`https://udesa-cam
 
 **Las notas del laboratorio las informa el navegador del estudiante:** sirven para práctica calificada, no para exámenes.
 
-Las páginas del servidor (la de inicio y la del laboratorio) enlazan al repositorio original y al Cafecito del autor: se cambian en `REPO_URL` y `CAFECITO_URL` de `src/remote/handler.ts` y en el pie de `lab/index.html`.
+Las páginas del servidor (la de inicio y la del laboratorio) enlazan al repositorio original y al Cafecito del autor: se cambian en `REPO_URL` y `CAFECITO_URL` de `src/remote/page.ts` y en el pie de `lab/index.html`.
 

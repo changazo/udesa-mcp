@@ -5,10 +5,10 @@ import { beginPasswordLogin, completePasswordLogin, OTP_REJECTED, PASSWORD_REJEC
 import { decodeSnapshot, encodeSnapshot, type WebCookie, type WebSessionSnapshot, type WebSessionSource } from "../web/session.js";
 import type { WebOperation, WebTransport } from "../web/transport.js";
 import type { KvClient } from "../write/store.js";
-import { reasonMessage, recoveryAction, trustState, webAuthError, type ConnectionReason, type DiagnosticReport, type LocalWebMethod, type RecoveryAction, type RenewalState, type WebBootstrap } from "./connection-contracts.js";
+import { panelActionForReason, reasonMessage, recoveryAction, trustState, webAuthError, type Check, type ConnectionReason, type DiagnosticReport, type LocalWebMethod, type RecoveryAction, type RenewalState, type WebBootstrap } from "./connection-contracts.js";
 import { connectionKey, ConnectionStore, emptyRecord, RECEIPT_WINDOW_MS, type ActiveConnection, type ConnectionRecord, type PendingTransition } from "./connection-store.js";
 import type { KvSecretBox } from "./web-store.js";
-import { runDiagnostics } from "./connection-diagnostics.js";
+import { CHECK_METHODS, classifyApiError, runDiagnostics } from "./connection-diagnostics.js";
 
 /**
  * Coordinador de la conexión web (ADR-141 en el remoto; ADR-142 en el MCP local, sobre un archivo con
@@ -113,6 +113,14 @@ export class ConnectionService {
 
     get mode(): "remote" | "local" {
         return this.d.mode ?? "remote";
+    }
+
+    get expectedUserId(): number {
+        return this.d.expectedUserId;
+    }
+
+    get profileId(): string {
+        return this.d.profileId;
     }
 
     private log(event: string, fields: Record<string, unknown>) {
@@ -291,7 +299,20 @@ export class ConnectionService {
         if (!p || !ACTIVE_STATES.includes(p.state)) return null;
         const now = this.now().getTime();
         if (p.state === "awaiting_code" && Date.parse(p.expires_at) <= now) return null;
+        // Un starting/submitting cuyo claim venció (corte de proceso/Lambda) deja de estar activo y pasa a incierto.
+        if ((p.state === "starting" || p.state === "submitting") && (!p.claim_until || Date.parse(p.claim_until) <= now)) return null;
         return p;
+    }
+
+    private pendingUncertain(rec: ConnectionRecord): boolean {
+        const p = rec.control.pending;
+        if (!p) return false;
+        if (p.state === "uncertain") return true;
+        if (p.state === "starting" || p.state === "submitting") {
+            const now = this.now().getTime();
+            return !p.claim_until || Date.parse(p.claim_until) <= now;
+        }
+        return false;
     }
 
     // ---------- fuente de sesión (los tres endpoints) ----------
@@ -349,9 +370,13 @@ export class ConnectionService {
                 const rec = await svc.record();
                 const g = svc.gate(rec);
                 if (g) throw svc.authError(g);
+                // Precedencia compartida: un fallo REST/identidad conocido manda antes de quemar intentos web o pedir código.
+                const top = svc.reasonOf(rec);
+                if (top === "identity_mismatch" || top === "api_token_invalid" || top === "api_unreachable") throw svc.authError(top);
                 if (svc.cfg.mode === "disabled") throw svc.authError("manual_disable");
                 if (!svc.cfg.login) throw svc.authError("config_incomplete");
                 if (svc.pendingActive(rec)) throw svc.authError("renewal_in_progress");
+                if (svc.pendingUncertain(rec)) throw svc.authError("attempt_uncertain");
                 if (rec.control.disabled) throw svc.authError(rec.control.disabled.reason);
                 // Con un canal para el código (diálogo local, ADR-142), una confianza vencida no frena: el login la renueva.
                 if (svc.d.interactiveCode) return;
@@ -567,13 +592,8 @@ export class ConnectionService {
         const blocked = this.startBlock(rec, !!opts.rearm);
         if (blocked) return blocked;
         // Para iniciar hace falta la identidad REST verificada (evidencia fresca).
-        try {
-            const v = await this.d.verifyApi();
-            if (v.userid !== this.d.expectedUserId) return this.outcome("failed", null, "identity_mismatch", reasonMessage("identity_mismatch"));
-        } catch (e) {
-            const code = toPublicError(e).code;
-            return this.outcome("failed", null, code === "NETWORK_ERROR" || code === "SERVICE_UNAVAILABLE" ? "kv_unavailable" : "api_token_invalid", code === "NETWORK_ERROR" || code === "SERVICE_UNAVAILABLE" ? "No se pudo verificar la identidad con la API de Moodle (el Campus no responde). No se envió nada." : reasonMessage("api_token_invalid"));
-        }
+        const apiCheck = await this.checkApiAndRecord();
+        if (apiCheck.reason) return this.outcome("failed", null, apiCheck.reason, reasonMessage(apiCheck.reason));
         const now = this.now();
         const id = `ren_${randomBytes(9).toString("base64url")}`;
         const reserved = await this.store.update((r) => {
@@ -625,6 +645,7 @@ export class ConnectionService {
         const nowMs = this.now().getTime();
         if (r.snapshot.user_id !== this.d.expectedUserId) {
             await this.markPending(id, "failed", "identity_mismatch");
+            await this.recordWebIdentityMismatch();
             return this.outcome("failed", id, "identity_mismatch", reasonMessage("identity_mismatch"));
         }
         if (!own?.expires || own.expires * 1000 - nowMs < TRUST_MARGIN_MS) {
@@ -728,11 +749,14 @@ export class ConnectionService {
 
     // ---------- activación de una recuperación por CLI ----------
 
-    /** POST «Activar y verificar recuperación»: adopta el sobre de epoch mayor tras verificar su sesión, sin contraseña ni MFA. */
+    /** POST «Activar y verificar recuperación»: adopta el sobre de epoch mayor tras verificar API y sesión, sin contraseña ni MFA. */
     async activate(): Promise<RenewalOutcome> {
         const rec = await this.record();
         const boot = this.cfg.bootstrap;
         if (this.gate(rec) !== "activation_pending" || !boot || boot.mode !== "enabled") return this.outcome("idle", null, this.gate(rec), "No hay una configuración de recuperación para activar.");
+        // Una identidad distinta o una API rechazada/sin respuesta bloquean la activación.
+        const apiCheck = await this.checkApiAndRecord();
+        if (apiCheck.reason) return this.outcome("failed", null, apiCheck.reason, reasonMessage(apiCheck.reason));
         const at = this.now().toISOString();
         const t = this.d.isolatedTransport(boot.session);
         let snapshot: WebSessionSnapshot;
@@ -740,8 +764,16 @@ export class ConnectionService {
             const op = await t.open();
             snapshot = op.rotated ? t.snapshotOf(op, this.now()) : boot.session;
         } catch (e) {
-            await this.store.update((r) => (r && r.config_epoch < boot.activation_epoch ? { ...r, activation: { epoch: boot.activation_epoch, state: "rejected", at, reason: toPublicError(e).code } } : null));
-            this.log("connection_activation", { outcome: "rejected", code: toPublicError(e).code });
+            const code = toPublicError(e).code;
+            await this.store.update((r) => (r && r.config_epoch < boot.activation_epoch ? { ...r, activation: { epoch: boot.activation_epoch, state: "rejected", at, reason: code } } : null));
+            this.log("connection_activation", { outcome: "rejected", code });
+            if (code === "IDENTITY_MISMATCH") {
+                await this.recordWebIdentityMismatch();
+                return this.outcome("failed", null, "identity_mismatch", reasonMessage("identity_mismatch"));
+            }
+            if (code === "NETWORK_ERROR" || code === "SERVICE_UNAVAILABLE") {
+                return this.outcome("failed", null, "api_unreachable", "No se pudo verificar la sesión de recuperación (el Campus no respondió). Volvé a comprobar antes de descartarla.");
+            }
             return this.outcome("failed", null, "activation_pending", "La sesión de la recuperación ya no es válida (venció entre la PC y el despliegue). Repetí la recuperación desde la PC.");
         }
         const own = boot.trust.find((c) => c.name === `MFA_TOKEN_${this.d.expectedUserId}`)!;
@@ -770,7 +802,120 @@ export class ConnectionService {
 
     // ---------- diagnóstico y estado público ----------
 
+    /** Registra un IDENTITY_MISMATCH detectado en una sesión web candidata o de activación. */
+    private async recordWebIdentityMismatch(): Promise<void> {
+        const at = this.now().toISOString();
+        await this.store
+            .update((r) => {
+                if (!r) return null;
+                const same = r.last_diagnostic && r.last_diagnostic.auth_generation === r.auth_generation && r.last_diagnostic.config_epoch === r.config_epoch;
+                const base = same ? r.last_diagnostic! : pendingReport(r.active?.renewal_id ?? null, r.config_epoch, r.auth_generation, r.active?.session_revision ?? null, at);
+                const webCheck: Check = { state: "failed", checked_at: at, reason: "IDENTITY_MISMATCH", method: CHECK_METHODS.web_session };
+                const idCheck: Check = { state: "failed", checked_at: at, reason: "identity_mismatch", method: CHECK_METHODS.identity };
+                const checks: DiagnosticReport["checks"] = { ...base.checks, web_session: webCheck, identity: idCheck };
+                const primary = this.reasonOf(r, checks);
+                return {
+                    ...r,
+                    last_diagnostic: {
+                        ...base,
+                        result: base.result === "pending" ? "partial" : base.result,
+                        checks,
+                        primary_reason: primary,
+                        panel_action: panelActionForReason(primary),
+                        next_action: primary ? this.action(primary).kind : null,
+                    },
+                };
+            })
+            .catch(() => undefined);
+    }
+
+    /** Verificación REST fresca (nunca caché) que actualiza la evidencia de API/identidad en la generación vigente. */
+    private async checkApiAndRecord(): Promise<{ api: Check; identity: Check; reason: "api_token_invalid" | "api_unreachable" | "identity_mismatch" | "config_conflict" | null }> {
+        let api: Check;
+        let identity: Check;
+        let reason: "api_token_invalid" | "api_unreachable" | "identity_mismatch" | "config_conflict" | null = null;
+        try {
+            const v = await this.d.verifyApi();
+            const at = this.now().toISOString();
+            if (v.userid === this.d.expectedUserId) {
+                api = { state: "ok", checked_at: at, reason: null, method: CHECK_METHODS.api_token };
+                identity = { state: "ok", checked_at: at, reason: null, method: CHECK_METHODS.identity };
+            } else {
+                reason = "identity_mismatch";
+                api = { state: "failed", checked_at: at, reason: "identity_mismatch", method: CHECK_METHODS.api_token };
+                identity = { state: "failed", checked_at: at, reason: "identity_mismatch", method: CHECK_METHODS.identity };
+            }
+        } catch (e) {
+            const cls = classifyApiError(e);
+            const at = this.now().toISOString();
+            reason = cls.reason;
+            api = { state: cls.state, checked_at: at, reason: cls.reason === "identity_mismatch" ? "identity_mismatch" : cls.reason === "config_conflict" ? "config_conflict" : cls.code, method: CHECK_METHODS.api_token };
+            identity =
+                cls.reason === "identity_mismatch"
+                    ? { state: "failed", checked_at: at, reason: "identity_mismatch", method: CHECK_METHODS.identity }
+                    : { state: "unknown", checked_at: at, reason: null, method: CHECK_METHODS.identity };
+        }
+        const at = this.now().toISOString();
+        await this.store
+            .update((r) => {
+                if (!r) return null;
+                const same = r.last_diagnostic && r.last_diagnostic.auth_generation === r.auth_generation && r.last_diagnostic.config_epoch === r.config_epoch;
+                const base = same ? r.last_diagnostic! : pendingReport(r.active?.renewal_id ?? null, r.config_epoch, r.auth_generation, r.active?.session_revision ?? null, at);
+                // Comprobar descifrado real antes de marcar persistencia ok.
+                let persistence = base.checks.persistence;
+                if (persistence.state === "not_checked") {
+                    try {
+                        this.activeSnapshot(r);
+                        this.activeTrust(r);
+                        persistence = { state: r.active ? "ok" : "failed", checked_at: at, reason: r.active ? null : "sin_conexion_adoptada", method: CHECK_METHODS.persistence };
+                    } catch (err) {
+                        persistence = { state: "failed", checked_at: at, reason: err instanceof CampusError && typeof err.details?.reason === "string" ? err.details.reason : "config_conflict", method: CHECK_METHODS.persistence };
+                    }
+                }
+                // Sólo conservar identidad fallida si el fallo anterior vino de la sesión web (si era de REST y ahora REST respondió ok, se destraba).
+                const webIdFailed = base.checks.web_session.reason === "IDENTITY_MISMATCH";
+                const mergedIdentity: Check = identity.state === "failed" ? identity : webIdFailed ? base.checks.identity : identity;
+                const checks: DiagnosticReport["checks"] = { ...base.checks, persistence, api_token: api, identity: mergedIdentity };
+                const primary = this.reasonOf(r, checks);
+                const trustReq = this.mode === "remote" || this.cfg.mode === "enabled";
+                const reqChecks = trustReq ? [checks.persistence, checks.api_token, checks.web_session, checks.identity, checks.device_trust] : [checks.persistence, checks.api_token, checks.web_session, checks.identity];
+                const anyNotChecked = reqChecks.some((x) => x.state === "not_checked");
+                const anyFailedOrUnknown = reqChecks.some((x) => x.state === "failed" || x.state === "unknown");
+                // No fabricar un finished_at de diagnóstico completo ni marcar "con problemas" cuando sólo falta comprobar la web.
+                const result: DiagnosticReport["result"] = anyFailedOrUnknown
+                    ? checks.persistence.state === "failed"
+                        ? "failed"
+                        : "partial"
+                    : anyNotChecked
+                      ? "pending"
+                      : "ready";
+                return {
+                    ...r,
+                    last_diagnostic: {
+                        ...base,
+                        finished_at: base.finished_at,
+                        result,
+                        checks,
+                        primary_reason: primary,
+                        panel_action: panelActionForReason(primary),
+                        next_action: primary ? this.action(primary).kind : null,
+                    },
+                };
+            })
+            .catch(() => undefined);
+        return { api, identity, reason };
+    }
+
+    /** Sólo la API REST (campus_get_status con verify=true sin verify_web). Nunca inicia sesión web. */
+    async probeApi(): Promise<Check> {
+        await this.record().catch(() => undefined);
+        const r = await this.checkApiAndRecord();
+        return r.api;
+    }
+
     async diagnose(): Promise<DiagnosticReport> {
+        // Asegurar migración/creación del registro antes del primer diagnóstico (evita descartar la primera comprobación).
+        await this.record().catch(() => undefined);
         return runDiagnostics({
             store: this.store,
             now: this.now,
@@ -779,46 +924,66 @@ export class ConnectionService {
             isolatedTransport: this.d.isolatedTransport,
             verifyApi: this.d.verifyApi,
             saveRotation: (s, base) => this.sessionSource().save(s, base),
-            nextAction: (rec) => this.reasonOf(rec),
+            nextAction: (rec, freshChecks) => this.reasonOf(rec, freshChecks),
             trustRequired: this.mode === "remote" || this.cfg.mode === "enabled",
             actionKind: (r) => this.action(r).kind,
         });
     }
 
     /** Sólo la sesión web publicada, aislada y sin login automático (campus_get_status con verify_web). */
-    async probeWeb(): Promise<{ state: "ok" | "failed" | "unknown"; checked_at: string; reason: string | null; [k: string]: unknown }> {
+    async probeWeb(): Promise<{ state: "ok" | "failed" | "unknown"; checked_at: string; reason: string | null; method: string; [k: string]: unknown }> {
         const at = () => this.now().toISOString();
         let snapshot: WebSessionSnapshot | null;
         try {
             snapshot = this.activeSnapshot(await this.record());
         } catch (e) {
-            return { state: "unknown", checked_at: at(), reason: toPublicError(e).code };
+            return { state: "unknown", checked_at: at(), reason: toPublicError(e).code, method: CHECK_METHODS.web_session };
         }
-        if (!snapshot) return { state: "failed", checked_at: at(), reason: "sin_sesion_publicada" };
+        if (!snapshot) return { state: "failed", checked_at: at(), reason: "sin_sesion_publicada", method: CHECK_METHODS.web_session };
         try {
             const t = this.d.isolatedTransport(snapshot);
             const op = await t.open();
             const extras = this.d.probeExtras ? await this.d.probeExtras(op).catch(() => ({})) : {};
             if (op.rotated && op.userId !== null) await this.sessionSource().save(t.snapshotOf(op, this.now()), snapshot.revision).catch(() => undefined);
-            return { state: "ok", checked_at: at(), reason: null, ...extras };
+            return { state: "ok", checked_at: at(), reason: null, method: CHECK_METHODS.web_session, ...extras };
         } catch (e) {
             const code = toPublicError(e).code;
-            return { state: code === "AUTH_REQUIRED" || code === "IDENTITY_MISMATCH" ? "failed" : "unknown", checked_at: at(), reason: code };
+            return { state: code === "AUTH_REQUIRED" || code === "IDENTITY_MISMATCH" ? "failed" : "unknown", checked_at: at(), reason: code, method: CHECK_METHODS.web_session };
         }
     }
 
-    /** Motivo principal que requiere atención (sin red), o null si nada. */
-    reasonOf(rec: ConnectionRecord): ConnectionReason | null {
+    /**
+     * Motivo principal que requiere atención según la precedencia compartida (Parte I §1), sin red:
+     * 1. identidad distinta (bloquea activación, renovación y escritura);
+     * 2. API rechaza el token (tiene precedencia sobre confianza por vencer o sesión web);
+     * 3. API sin respuesta / timeout / indeterminada (no traducir a inválido);
+     * 4. cercos de configuración / activación pendiente / corte manual;
+     * 5. estado de renovación, intento incierto o autologin deshabilitado;
+     * 6. confianza ausente o vencida, o sesión web fallida / sin publicar;
+     * 7. confianza por vencer (acción secundaria).
+     */
+    reasonOf(rec: ConnectionRecord, freshChecks?: DiagnosticReport["checks"]): ConnectionReason | null {
         const g = this.gate(rec);
-        if (g) return g;
-        if (this.cfg.mode === "disabled") return "manual_disable";
-        if (!this.cfg.login) return null; // sólo sesión: no hay renovación por panel
+        if (g === "stale_instance" || g === "config_conflict") return g;
+        const d = rec.last_diagnostic;
+        const checks = freshChecks ?? (d && d.auth_generation === rec.auth_generation && d.config_epoch === rec.config_epoch ? d.checks : null);
+        if (checks?.identity.state === "failed" || checks?.api_token.reason === "identity_mismatch") return "identity_mismatch";
+        if (checks?.api_token.state === "failed" && checks.api_token.reason === "config_conflict") return "config_conflict";
+        if (checks?.api_token.state === "failed") return "api_token_invalid";
+        if (checks?.api_token.state === "unknown") return "api_unreachable";
+        if (g === "activation_pending") return "activation_pending";
+        if (g === "manual_disable" || this.cfg.mode === "disabled") return "manual_disable";
+        if (this.cfg.mode !== "enabled" || !this.cfg.login) {
+            if (checks?.web_session.state === "failed") return "session_expired";
+            return null; // sólo sesión / cookie: no hay renovación automática por panel
+        }
         if (this.pendingActive(rec)) return "renewal_in_progress";
-        if (rec.control.pending?.state === "uncertain") return "attempt_uncertain";
+        if (this.pendingUncertain(rec)) return "attempt_uncertain";
         if (rec.control.disabled) return rec.control.disabled.reason;
         const t = trustState(rec.active?.trust_expires_at ?? null, this.now());
         if (t === "missing") return "trust_missing";
         if (t === "expired") return "trust_expired";
+        if (checks?.web_session.state === "failed" || !rec.active?.session_sealed) return "session_expired";
         if (t === "expiring") return "trust_expiring";
         return null;
     }
@@ -828,19 +993,39 @@ export class ConnectionService {
         let rec: ConnectionRecord;
         try {
             rec = await this.record();
+            // Verificar descifrado real antes de informar persistencia ok (detecta rotación de clave como config_conflict).
+            this.activeSnapshot(rec);
+            this.activeTrust(rec);
         } catch (e) {
             const reason = (e instanceof CampusError && typeof e.details?.reason === "string" ? e.details.reason : "kv_unavailable") as ConnectionReason;
-            return { schema_version: 1, mode: this.mode, persistence: { state: "failed", checked_at: this.now().toISOString(), reason }, action: this.action(reason) };
+            return {
+                schema_version: 1,
+                mode: this.mode,
+                expected_user_id: this.d.expectedUserId,
+                device_trust: { state: "unknown", expires_at: null, checked_at: null, method: CHECK_METHODS.device_trust },
+                persistence: { state: "failed", checked_at: this.now().toISOString(), reason, method: CHECK_METHODS.persistence },
+                primary_action: panelActionForReason(reason),
+                action: this.action(reason),
+            };
         }
         const reason = this.reasonOf(rec);
         const d = rec.last_diagnostic;
-        const current = d && d.auth_generation === rec.auth_generation && d.config_epoch === rec.config_epoch;
-        const check = (k: keyof DiagnosticReport["checks"]) => (current ? { state: d!.checks[k].state, checked_at: d!.checks[k].checked_at } : { state: "not_checked", checked_at: null });
+        const current = !!(d && d.auth_generation === rec.auth_generation && d.config_epoch === rec.config_epoch);
+        const check = (k: keyof DiagnosticReport["checks"]) =>
+            current
+                ? {
+                      state: d!.checks[k].state,
+                      checked_at: d!.checks[k].checked_at,
+                      ...(d!.checks[k].reason ? { reason: d!.checks[k].reason } : {}),
+                      ...(d!.checks[k].method ? { method: d!.checks[k].method } : {}),
+                  }
+                : { state: "not_checked", checked_at: null };
         const local = this.mode === "local";
         const method = local ? (this.d.localMethod?.() ?? (this.cfg.mode === "enabled" ? "autologin" : rec.active?.session_sealed ? "cookie" : "none")) : null;
         // Local sin sesión y sin login automático: no hay motivo del catálogo, pero sí algo que hacer.
-        const action: RecoveryAction | null = reason ? this.action(reason) : local && method !== "autologin" && !rec.active?.session_sealed ? this.action("session_missing") : null;
-        const webSession: Record<string, unknown> = { ...check("web_session"), present: !!rec.active?.session_sealed };
+        const effectiveReason: ConnectionReason | "session_missing" | null = reason ?? (local && method !== "autologin" && !rec.active?.session_sealed ? "session_missing" : null);
+        const action: RecoveryAction | null = effectiveReason ? this.action(effectiveReason) : null;
+        const webSession: Record<string, unknown> = { ...check("web_session"), present: !!rec.active?.session_sealed, ...(rec.active?.published_at ? { published_at: rec.active.published_at } : {}) };
         if (local && rec.active?.session_sealed) {
             const lastUsed = rec.active.last_used_at ?? rec.active.published_at;
             const limit = this.d.inactivityLimitS?.() ?? null;
@@ -849,19 +1034,26 @@ export class ConnectionService {
             webSession.estimate_basis = limit ? "limite_medido" : "limite_documentado_4h";
             if (method === "autologin") webSession.note = "Con el login automático, una sesión vencida se renueva sola mientras la confianza del dispositivo esté vigente.";
         }
-        const trustInfo = local && method !== "autologin" ? { state: "not_applicable", expires_at: rec.active?.trust_expires_at ?? null } : { state: trustState(rec.active?.trust_expires_at ?? null, this.now()), expires_at: rec.active?.trust_expires_at ?? null };
+        const nowIso = this.now().toISOString();
+        const trustInfo =
+            local && method !== "autologin"
+                ? { state: "not_applicable", expires_at: rec.active?.trust_expires_at ?? null, checked_at: nowIso, method: CHECK_METHODS.device_trust }
+                : { state: trustState(rec.active?.trust_expires_at ?? null, this.now()), expires_at: rec.active?.trust_expires_at ?? null, checked_at: current && d!.checks.device_trust.checked_at ? d!.checks.device_trust.checked_at : nowIso, method: CHECK_METHODS.device_trust };
         return {
             schema_version: 1,
             mode: this.mode,
             ...(local ? { method } : {}),
+            expected_user_id: this.d.expectedUserId,
             api_token: check("api_token"),
             web_session: webSession,
+            identity: check("identity"),
             device_trust: trustInfo,
-            persistence: { state: "ok", checked_at: this.now().toISOString() },
+            persistence: { state: "ok", checked_at: nowIso, method: CHECK_METHODS.persistence },
             renewal: { state: rec.control.pending?.state ?? "idle", reason: rec.control.pending?.reason ?? null, last_result: rec.receipts.at(-1) ? { renewal_id: rec.receipts.at(-1)!.renewal_id, at: rec.receipts.at(-1)!.at } : null },
             activation: rec.config_epoch < this.cfg.epoch && this.cfg.mode === "enabled" ? { state: rec.activation?.state ?? "pending", expected_epoch: this.cfg.epoch, observed_epoch: rec.config_epoch } : null,
-            last_diagnostic: d ? { result: current ? d.result : "superseded", finished_at: d.finished_at, auth_generation: d.auth_generation } : null,
+            last_diagnostic: d ? { result: current ? d.result : "superseded", finished_at: d.finished_at, auth_generation: d.auth_generation, stale: !current } : null,
             auth_generation: rec.auth_generation,
+            primary_action: panelActionForReason(effectiveReason),
             action,
         };
     }

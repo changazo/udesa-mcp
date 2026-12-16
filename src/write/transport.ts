@@ -23,6 +23,10 @@ export interface WriteTransportOptions {
     fetch?: FetchLike;
     /** Sólo tests: otra tabla de funciones (por defecto WRITE_FUNCTIONS). */
     table?: Readonly<Record<string, RestWriteSpec>>;
+    /** Instrucción humana cuando Moodle rechaza el token REST. */
+    loginHint?: string;
+    /** Metadatos tipados de recuperación del token móvil (Parte I §1–§2). */
+    loginRecovery?: Record<string, unknown>;
 }
 
 /** La petición pudo haber llegado a Moodle: el efecto se averigua releyendo. */
@@ -79,7 +83,10 @@ export class WriteTransport {
             if (res.status === 401) {
                 await res.body?.cancel().catch(() => undefined);
                 this.opts.tokenSource.reportRejected(token);
-                throw new CampusError("AUTH_REQUIRED", "Moodle rechazó el token al subir los archivos (HTTP 401); no se publicó nada.", { details: { stage: "upload_draft", http_status: 401 } });
+                throw new CampusError("AUTH_REQUIRED", "Moodle rechazó el token al subir los archivos (HTTP 401); no se publicó nada.", {
+                    humanAction: this.opts.loginHint,
+                    details: { ...(this.opts.loginRecovery ?? { component: "mobile_token", reason: "api_token_invalid" }), stage: "upload_draft", http_status: 401 },
+                });
             }
             // ADR-134: un rechazo HTTP de la subida identifica etapa y estado, sin volcar el cuerpo (HTML del Campus).
             if (res.status >= 400 && res.status < 500 && res.status !== 401) {
@@ -102,7 +109,11 @@ export class WriteTransport {
                 const errorcode = ex.success ? (ex.data.errorcode ?? undefined) : undefined;
                 if (errorcode && TOKEN_ERRORS.has(errorcode)) {
                     this.opts.tokenSource.reportRejected(token);
-                    throw new CampusError("AUTH_REQUIRED", "Moodle rechazó el token al subir los adjuntos; no se publicó nada.", { moodleErrorcode: errorcode });
+                    throw new CampusError("AUTH_REQUIRED", "Moodle rechazó el token al subir los adjuntos; no se publicó nada.", {
+                        moodleErrorcode: errorcode,
+                        humanAction: this.opts.loginHint,
+                        details: { ...(this.opts.loginRecovery ?? { component: "mobile_token", reason: "api_token_invalid" }), stage: "upload_draft" },
+                    });
                 }
                 const message = ex.success ? (ex.data.message ?? ex.data.exception) : "respuesta inesperada";
                 throw new CampusError("MOODLE_REJECTED", `Moodle rechazó la subida de adjuntos: ${String(message).slice(0, 300)}. No se publicó nada.`, { moodleErrorcode: errorcode, details: { stage: "upload_draft", http_status: res.status } });
@@ -178,7 +189,11 @@ export class WriteTransport {
                 if (errorcode && TOKEN_ERRORS.has(errorcode)) {
                     this.opts.tokenSource.reportRejected(token);
                     // El token se valida antes de ejecutar la función: no se aplicó nada.
-                    throw new CampusError("AUTH_REQUIRED", `Moodle rechazó el token antes de ${fn}; no se aplicó nada.`, { moodleErrorcode: errorcode });
+                    throw new CampusError("AUTH_REQUIRED", `Moodle rechazó el token antes de ${fn}; no se aplicó nada.`, {
+                        moodleErrorcode: errorcode,
+                        humanAction: this.opts.loginHint,
+                        details: this.opts.loginRecovery ?? { component: "mobile_token", reason: "api_token_invalid" },
+                    });
                 }
                 throw new CampusError("MOODLE_REJECTED", `Moodle rechazó ${fn}: ${message}`, { moodleErrorcode: errorcode });
             }

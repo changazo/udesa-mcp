@@ -31,6 +31,8 @@ export interface TransportOptions {
     listedFunctions?: () => ReadonlySet<string> | null;
     /** Instrucción para el humano cuando el token deja de ser válido. */
     loginHint?: string;
+    /** Detalles cerrados de recuperación para AUTH_REQUIRED del token móvil (remoto o local). */
+    loginRecovery?: Record<string, unknown>;
 }
 
 const TOKEN_ERRORS = new Set(["invalidtoken", "expiredtoken", "invalidtokensession"]);
@@ -202,6 +204,7 @@ export class MoodleTransport {
         return new CampusError(code, `Moodle rechazó ${fn}: ${message}`, {
             moodleErrorcode: errorcode,
             humanAction: code === "AUTH_REQUIRED" ? `El token ya no es válido. ${this.opts.loginHint ?? "Volvé a iniciar sesión con la CLI."}` : undefined,
+            details: code === "AUTH_REQUIRED" ? this.opts.loginRecovery : undefined,
         });
     }
 
@@ -248,7 +251,11 @@ export class MoodleTransport {
                                     : err.errorcode && PERMISSION_ERRORS.has(err.errorcode)
                                       ? "MOODLE_PERMISSION_DENIED"
                                       : "MOODLE_ERROR";
-                            throw new CampusError(code, `Moodle rechazó la descarga: ${(err.error ?? "error").slice(0, 200)}`, { moodleErrorcode: err.errorcode });
+                            throw new CampusError(code, `Moodle rechazó la descarga: ${(err.error ?? "error").slice(0, 200)}`, {
+                                moodleErrorcode: err.errorcode,
+                                humanAction: code === "AUTH_REQUIRED" ? `El token ya no es válido. ${this.opts.loginHint ?? "Volvé a iniciar sesión con la CLI."}` : undefined,
+                                details: code === "AUTH_REQUIRED" ? this.opts.loginRecovery : undefined,
+                            });
                         }
                     }
                     return { bytes, contentType };

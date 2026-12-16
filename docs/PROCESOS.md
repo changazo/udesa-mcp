@@ -40,25 +40,47 @@ Para revisar el estado local: `campus auth status --profile udesa-docente --veri
 
 ## Renovar el token móvil
 
-Cuándo: `AUTH_REQUIRED` generalizado, o después de una revocación.
+Cuándo: `AUTH_REQUIRED` generalizado, `api_token_invalid` en `campus_get_status` o el aviso **«Recuperar token de Moodle»** en `/admin/conexion` (o en el panel local `panel` / `auth web panel`). El panel muestra este mismo instructivo **un paso por vez** con botón «Copiar comando» y no ofrece pedir código web mientras la API esté caída.
 
-1. Login local, con contraseña o con Google ([LOGIN_GOOGLE.md](LOGIN_GOOGLE.md)):
+1. **Preparar Vercel (sólo si usás el remoto):** en el checkout correcto, comprobá tu sesión y vínculo:
+
+   ```bash
+   vercel whoami
+   ```
+
+   Si la sesión venció (incluso si la CLI muestra un aviso de deprecación junto con el rechazo), ejecutá `vercel login` en el navegador oficial y repetí `vercel whoami`. Confirmá que `.vercel/project.json` apunta al proyecto y equipo de producción correctos; no elijas un proyecto alternativo ni pegues tokens de Vercel.
+
+2. **Obtener un token de Moodle:** login local con contraseña o con Google ([LOGIN_GOOGLE.md](LOGIN_GOOGLE.md)):
 
    ```bash
    node build/cli.js auth login --profile udesa-docente --method native
    ```
 
-2. Si usás el remoto, publicá el token y redesplegá:
+   Si el login local ya fue exitoso y lo que falló antes fue Vercel, salteá este paso y retomá directo en el paso 3 sin volver a ingresar contraseña ni código.
+
+3. **Publicar en Vercel (remoto):** valida el token contra Moodle, comprueba la sesión/vínculo de Vercel y sube `CAMPUS_MOODLE_TOKEN` (sensible) y `CAMPUS_EXPECTED_USERID`:
 
    ```bash
    node build/cli.js remote push-token --profile udesa-docente
    ```
 
+   Salida esperada: estado `configuration_published_pending_deploy` (**«Publicado; falta desplegar»**). Si falla o informa `publish_incomplete` (publicación incompleta), **no avances al despliegue**: corregí la causa que indica la CLI y repetí este paso. (Opcional: `--redeploy` publica y aplica en un solo comando; `--base-url https://<dominio>` o `CAMPUS_REMOTE_URL` muestra el enlace exacto al panel).
+
+4. **Aplicar en producción (remoto):**
+
    ```bash
-   vercel deploy --prod
+   node build/cli.js remote push-token --profile udesa-docente --deploy-only
    ```
 
-Moodle suele devolver **el mismo** token si el anterior sigue vigente. En ese caso el remoto no necesita cambios. `push-token` valida el token contra Moodle antes de subirlo.
+   El comando compara el despliegue activo de producción contra el checkout local antes de aplicar:
+   - Si el checkout limpio coincide con la fuente en producción, ejecuta `vercel deploy --prod`.
+   - Si el checkout tiene cambios o un commit distinto al de producción, reconstruye el despliegue activo por ID (`vercel redeploy <deployment-id> --target production --non-interactive`) para aplicar la variable nueva **sin publicar código distinto** (excepto en despliegues *prebuilt*, donde se detiene en `deploy_blocked_source_drift` y explica la excepción documentada por Vercel).
+   - Si aparece otro despliegue en producción (o uno en curso) entre la publicación/verificación y la aplicación, se detiene en `deploy_blocked_concurrent_change` y pide revisar.
+   - Si falla el deploy, el estado queda en **«Publicado; falta desplegar»** y retomás sólo este paso con `--deploy-only` sin repetir el login ni volver a subir el token. Si el resultado es `deploy_inconclusive`, comprobá qué despliegue quedó activo (`vercel ls --prod`) antes de reintentar.
+
+5. **Verificar en el remoto:** abrí `/admin/conexion` y pulsá **«Verificar conexión»** (o consultá `campus_get_status({verify: true, verify_web: true})`). Ni `/health`, ni el código de salida del deploy ni que el token local funcione prueban que el conector remoto quedó recuperado. Recién cuando la API responda con la identidad esperada, el panel ofrecerá renovar la sesión web o la confianza si hiciera falta.
+
+Moodle suele devolver **el mismo** token si el anterior sigue vigente. En ese caso el remoto no necesita cambios. `push-token` valida el token contra Moodle antes de subirlo y guarda el historial de estados (sin secretos) en `remote-push-token.json` (`local_token_validated`, `publish_failed`, `publish_incomplete`, `configuration_published_pending_deploy`, `deploy_blocked_source_drift`, `deploy_blocked_concurrent_change`, `deploy_inconclusive`, `deployed_pending_verification`).
 
 ## Renovar la sesión web
 
@@ -123,13 +145,14 @@ La sesión, la confianza del dispositivo, los intentos y las renovaciones viven 
    - Cuando vence la confianza del dispositivo, abre un **diálogo de Windows** para el código del correo. No lo escribas en el chat.
    - Si el diálogo no abre, la herramienta devuelve `AUTH_REQUIRED` con el comando del panel local: renová con el paso 4.
 
-4. **Renovar la confianza (cada ~28 días, o antes):** el panel de conexión de esta PC.
+4. **Renovar la confianza (cada ~28 días, o antes):** el panel de conexión de esta PC (atajo `panel`, equivalente a `auth web panel`).
 
    ```bash
-   node build/cli.js auth web panel --profile udesa-docente
+   node build/cli.js panel --profile udesa-docente
    ```
 
    - Abre tu navegador en `http://127.0.0.1:<puerto>/<secreto>/conexion`. Sólo responde en esta PC; el secreto de la dirección es la llave mientras está abierto: no lo compartas.
+   - Esa terminal mantiene el panel encendido (`Ctrl+C` lo cierra); si el panel te indica correr otro comando (por ej. `auth login`), hacelo en una **segunda pestaña o ventana de terminal** para que el panel siga respondiendo al volver.
    - Los pasos son los del remoto: «Enviar código y renovar», escribir el código del correo en el panel y «Confirmar y verificar». Termina con una comprobación automática.
    - El panel **nunca pide la contraseña**: si no hay login automático, muestra el comando de la terminal.
    - Se cierra solo después de una renovación verificada, a los 15 minutos sin uso o con Ctrl+C. Con `--no-open` sólo muestra el enlace.
@@ -180,7 +203,7 @@ El panel muestra hasta cuándo vale la confianza, en hora de Argentina, y cuánt
 - **«No recibí el código»:** revisá spam y esperá un par de minutos. Si no llega, «Cancelar» y volvé a iniciar cuando termine la pausa (10 minutos después de un intento fallido; 2 minutos después de uno correcto).
 - **«El Campus no aceptó el código»:** puede ser incorrecto o haber vencido (vale 10 minutos). Iniciá otra renovación cuando termine la pausa.
 - **«No pudimos confirmar el resultado del intento»:** hubo un corte justo después de enviar la contraseña o el código. El servidor **no reenvía nada solo**. Revisá tus [sesiones del navegador](https://campusvirtual.udesa.edu.ar/report/usersessions/user.php) y, si querés, apretá «Iniciar otra renovación».
-- **«La renovación quedó guardada. No pudimos comprobar la conexión»:** la renovación está publicada; repetí sólo «Comprobar conexión» (no pide otro código).
+- **«La renovación quedó guardada. No pudimos comprobar la conexión»:** la renovación está publicada; repetí sólo «Verificar conexión» (no pide otro código).
 - **Límites:** hasta 6 intentos por día, compartidos con el login automático; el panel dice desde qué hora se puede volver a intentar.
 - Contraseña rechazada, configuración incompleta o en conflicto, token de la API inválido u otra cuenta: el panel no lo puede resolver y pide la recuperación desde la PC (abajo).
 

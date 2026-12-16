@@ -153,6 +153,7 @@ Estado de cada decisión. El estatus completo está en la línea **Estatus** de 
 | [141](#adr-141--renovación-de-la-conexión-web-del-remoto-desde-un-panel-privado) | Renovación de la conexión web del remoto desde un panel privado | adoptada |
 | [142](#adr-142--conexión-web-del-mcp-local-con-el-modelo-del-remoto) | Conexión web del MCP local con el modelo del remoto | adoptada |
 | [143](#adr-143--foros-período-de-visualización-y-enviar-sin-demora) | Foros: período de visualización y «enviar sin demora» | adoptada; validada en real |
+| [144](#adr-144--recuperación-guiada-de-la-conexión-panel-precedencia-y-cli-vercel) | Recuperación guiada de la conexión (panel, precedencia y CLI Vercel) | adoptada; validada en real |
 
 ## ADR-001 · Ubicación y alcance del runtime
 
@@ -2917,3 +2918,31 @@ Se corrigen las descripciones y advertencias de mensajes y calificación que ide
   - sin timed posts.
 
 Además, `fake-forum` simula `/mod/forum/post.php`.
+
+## ADR-144 · Recuperación guiada de la conexión (panel, precedencia y CLI Vercel)
+
+**Fecha:** 2026-12-15 · **Estatus:** adoptada; validada en real · **Origen:** incidente de token REST inválido con confianza web aún vigente y CLI de Vercel sin sesión (reproducido también en el panel local `auth web panel`).
+
+**Problema observado:**
+- `ConnectionService.reasonOf()` no consultaba `rec.last_diagnostic`, por lo que un rechazo REST (`api_token_invalid`) quedaba tapado por un aviso de confianza por vencer (`trust_expiring`). Tanto `/admin/conexion` como el panel local ofrecían «Enviar código y renovar» como acción principal aunque la renovación web exige verificar primero la identidad vía REST.
+- En el panel remoto, `unresolvable` enviaba a `campus remote autologin renew --redeploy` incluso cuando fallaba el token REST; y un fallo de red de `verifyApi()` en `start()` se mapeaba a `kv_unavailable` en lugar de estado indeterminado.
+- En el panel local (`local-panel.ts`), `/logo.png` y `/favicon.png` devolvían 404 y la CSP bloqueaba imágenes (`img-src` ausente).
+- `remote push-token` no verificaba la sesión de Vercel (`vercel whoami`), no distinguía publicación incompleta (`CAMPUS_MOODLE_TOKEN` ok pero `CAMPUS_EXPECTED_USERID` fallido), no clasificaba salidas mixtas con aviso de deprecación + sesión vencida, ni protegía la fuente activa en producción cuando el checkout local tenía otro commit.
+
+**Decisión:**
+1. **Precedencia única compartida** entre el panel remoto (`/admin/conexion`), el panel local (`panel` / `auth web panel`), `campus_get_status` (incluyendo `verify: true` sin `verify_web`) y los errores `AUTH_REQUIRED` (REST `component: "mobile_token"` y web `component: "web_session"`):
+   - `identity_mismatch` → **Revisar la cuenta del Campus** (bloquea activación, renovación y escrituras; muestra `userid` esperado sin secretos).
+   - `api_token_invalid` → **Recuperar token de Moodle** (instructivo paso a paso en el panel, sin botón de código web; aclara que la renovación web espera a la API).
+   - `api_unreachable` (motivo cerrado para timeout/red/respuesta indeterminada) → **Volver a comprobar** (nunca traducido a «inválido» ni a `kv_unavailable`).
+   - `activation_pending` / fallos de configuración o almacén → **Activar y verificar recuperación** o **Resolver la configuración**, sin revocar sesiones útiles.
+   - API operativa + sesión web caída o vencida → **Renovar sesión web** (flujo de código en el panel; aclara que REST sigue operativo).
+   - API y web operativas + confianza por vencer → **Verificar conexión** como principal y **Renovar confianza** como **acción secundaria** (`priority: "secondary"`).
+   - Todo operativo → **Verificar conexión**, mostrando estado, fecha y método de verificación por cada uno de los 5 componentes (API, sesión web, confianza, identidad, persistencia), separando GitHub / OAuth MCP / CLI de Vercel.
+2. **Instructivo paso a paso en el panel (`?paso=1..5` remoto, `?paso=1..2` local):** muestra un paso por vez (nunca un bloque único para pegar de corrido), con botón **Copiar comando** respaldado por un script inline mínimo autorizado con `nonce` criptográfico por respuesta (`script-src 'nonce-...'`), perfil válido del checkout (sin rutas de Windows hardcodeadas), salida esperada, qué hacer si falla y enlace a la guía de instalación.
+3. **Panel local (`local-panel.ts`, `page.ts`, `connection-handler.ts`, `cli.ts`, `scripts/empaquetar.mjs`):** sirve `/logo.png`, `/favicon.png` y `/apple-touch-icon.png` desde `public/` bajo validación estricta de `Host` (`127.0.0.1:<puerto>`), agrega `img-src 'self'` a la CSP y conserva esos tres íconos en el paquete precompilado. Incorpora diseño responsive horizontal en 2 columnas con badges por capa y comando en una sola línea, el atajo `campus panel --profile <id>` y aviso explícito de abrir una segunda pestaña o ventana de terminal cuando el panel indica correr otro comando.
+4. **CLI (`src/cli/remote.ts`, `src/cli/remote-push-token.ts`, `src/cli/remote-autologin.ts`):**
+   - `classifyVercelError` separa `session_invalid`, `insufficient_permissions`, `project_unlinked`, `prebuilt_redeploy_unsupported`, `network_error` y `unknown`, limpiando secuencias ANSI y cajas Unicode de actualización de Vercel CLI 50.x, redactando valores sensibles y priorizando siempre `session_invalid` cuando viene mezclado con avisos de deprecación de la CLI.
+   - `remote push-token [--redeploy | --deploy-only] [--base-url https://<dominio>]` persiste estados locales sin secretos (`local_token_validated`, `publish_failed`, `publish_incomplete`, `configuration_published_pending_deploy`, `deploy_blocked_source_drift`, `deploy_blocked_concurrent_change`, `deploy_inconclusive`, `deployed_pending_verification`).
+   - Al aplicar en producción, contrasta el despliegue activo (fuente A, enriquecido con `vercel inspect` y detectando despliegues `BUILDING`/`QUEUED` en curso) con el checkout (fuente B): si difieren, reconstruye A por ID (`vercel redeploy <id> --target production --non-interactive`) sin publicar B, respetando la excepción documentada de Vercel para despliegues *prebuilt*, y se detiene si aparece un despliegue concurrente C antes o después de la ejecución. Nunca declara «Conexión verificada» desde la CLI.
+
+**Tests:** `tests/remote/guided-recovery.test.ts` y `tests/unit/remote-push-token.test.ts`, más toda la suite existente de conexión y panel.

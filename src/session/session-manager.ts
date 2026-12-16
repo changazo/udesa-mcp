@@ -1,5 +1,6 @@
 import { cliCommand } from "../util/cli-command.js";
 import { CampusError, LOGIN_HINT } from "../errors.js";
+import { identityMismatchDetails, mobileTokenRecoveryDetails } from "../remote/connection-contracts.js";
 import { canonicalSiteUrl, type Profile } from "../config/profile.js";
 import { SiteInfoSchema, type SiteInfo } from "../moodle/schemas.js";
 import { MoodleTransport, type FetchLike, type TokenSource } from "../moodle/transport.js";
@@ -43,6 +44,8 @@ export interface SessionDeps {
     now?: () => Date;
     /** Instrucción al humano cuando hace falta un token nuevo (local: login; remoto: push-token). */
     loginHint?: string;
+    /** Detalles cerrados de recuperación para AUTH_REQUIRED del token móvil (remoto: panel; local: CLI). */
+    loginRecovery?: Record<string, unknown>;
 }
 
 /**
@@ -60,6 +63,10 @@ export class SessionManager implements TokenSource {
 
     private get loginHint() {
         return this.deps.loginHint ?? LOGIN_HINT(this.deps.profile.profile_id);
+    }
+
+    private get loginRecovery() {
+        return this.deps.loginRecovery ?? mobileTokenRecoveryDetails({ mode: "local", cli: cliCommand(), profileId: this.deps.profile.profile_id });
     }
 
     private get account() {
@@ -86,6 +93,7 @@ export class SessionManager implements TokenSource {
             maxConcurrent: p.limits.max_concurrent_requests,
             fetch: this.deps.fetch,
             loginHint: this.loginHint,
+            loginRecovery: this.loginRecovery,
             listedFunctions: () => {
                 const fns = this.lastVerified?.info.functions;
                 return fns ? new Set(fns.map((f) => f.name)) : null;
@@ -104,11 +112,13 @@ export class SessionManager implements TokenSource {
         if (!stored) {
             throw new CampusError("AUTH_REQUIRED", "No hay una sesión del Campus guardada para este perfil.", {
                 humanAction: this.loginHint,
+                details: this.loginRecovery,
             });
         }
         if (stored === this.rejectedToken) {
             throw new CampusError("AUTH_REQUIRED", "Moodle rechazó el token guardado (vencido o revocado).", {
                 humanAction: this.loginHint,
+                details: this.loginRecovery,
             });
         }
         this.cachedToken = stored;
@@ -135,14 +145,30 @@ export class SessionManager implements TokenSource {
         return this.lastVerified ?? this.verify();
     }
 
+    private identityMismatchError(message: string): CampusError {
+        const recovery = this.loginRecovery.recovery as { url?: string | null } | undefined;
+        const remoteUrl = typeof recovery?.url === "string" ? recovery.url : null;
+        if (remoteUrl) {
+            return new CampusError("IDENTITY_MISMATCH", message, {
+                humanAction: `Abrí ${remoteUrl} y revisá la cuenta del Campus configurada antes de activar o escribir.`,
+                details: identityMismatchDetails({ mode: "remote", panelUrl: remoteUrl }),
+            });
+        }
+        return new CampusError("IDENTITY_MISMATCH", message, {
+            humanAction: `Revisá la sesión con: ${cliCommand()} auth status --profile ${this.deps.profile.profile_id} --verify`,
+            details: identityMismatchDetails({ mode: "local", cli: cliCommand(), profileId: this.deps.profile.profile_id }),
+        });
+    }
+
     private async doVerify(): Promise<VerifiedSite> {
         const info = await this.transport.call("core_webservice_get_site_info", {}, SiteInfoSchema);
         this.assertSite(info);
         const meta = this.deps.metadata.read();
         if (meta && meta.identity.user_id !== info.userid) {
-            throw new CampusError("IDENTITY_MISMATCH", "El token guardado pertenece a otra identidad que la registrada para este perfil.", {
-                humanAction: `Revisá la sesión con: ${cliCommand()} auth status --profile ${this.deps.profile.profile_id}`,
-            });
+            // Limpiar el token cacheado para que un `auth login` posterior surta efecto sin reiniciar el proceso.
+            this.cachedToken = null;
+            this.lastVerified = null;
+            throw this.identityMismatchError("El token guardado pertenece a otra identidad que la registrada para este perfil.");
         }
         this.lastVerified = { info, verified_at: this.now().toISOString() };
         return this.lastVerified;
@@ -156,7 +182,9 @@ export class SessionManager implements TokenSource {
             site = "(inválida)";
         }
         if (site !== this.deps.profile.site_url) {
-            throw new CampusError("IDENTITY_MISMATCH", `El sitio que respondió (${site}) no es el configurado (${this.deps.profile.site_url}).`);
+            this.cachedToken = null;
+            this.lastVerified = null;
+            throw this.identityMismatchError(`El sitio que respondió (${site}) no es el configurado (${this.deps.profile.site_url}).`);
         }
     }
 

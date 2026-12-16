@@ -14,7 +14,7 @@ import { passwordLogin, type LoginResult } from "../web/login.js";
 import { encodeSnapshot, MemoryWebSessionSource, type WebCookie } from "../web/session.js";
 import { WebTransport, webUserAgent } from "../web/transport.js";
 import { promptHidden, promptVisible, requireTty } from "./prompt.js";
-import { vercelAvailable, vercelDeployProd, vercelEnvAdd, vercelEnvRm, vercelProjectLinked, type VercelDeployResult } from "./remote.js";
+import { classifyVercelError, vercelAvailable, vercelDeployProd, vercelEnvAdd, vercelEnvRm, vercelProjectLinked, type VercelDeployResult } from "./remote.js";
 
 /**
  * `campus remote autologin renew|enable|disable|deploy|status` (ADR-127, renovado en ADR-141). Lo corre
@@ -221,8 +221,15 @@ export async function remoteAutologinCommand(action: string | undefined, w: Remo
         out("Desplegando a producción (vercel deploy --prod)…");
         const r = await d.vercelDeploy();
         if (!r.ok) {
-            err(`Falló el paso «deploy» (vercel deploy --prod, código ${r.code ?? "sin lanzar"}): ${r.stderr_tail || "sin detalle"}`);
-            err(`La configuración quedó publicada pero NO desplegada: producción sigue con la anterior. Reintentá sin otro código con ${cmd("remote autologin deploy")} (o vercel deploy --prod).`);
+            const cls = r.error ?? classifyVercelError(r.stderr_tail, r.code);
+            err(`Falló el paso «deploy» (vercel deploy --prod, código ${r.code ?? "sin lanzar"}, ${cls.kind}): ${cls.summary}${cls.raw_tail ? ` — ${cls.raw_tail}` : ""}`);
+            err(cls.next_step);
+            if (cls.deprecation_warning) err("Nota secundaria: la CLI de Vercel también mostró un aviso de deprecación, pero la causa del fallo es la indicada arriba.");
+            if (r.inconclusive) {
+                err("El resultado del deploy fue inconcluso: comprobá en Vercel (`vercel ls --prod`) qué despliegue quedó activo antes de repetir.");
+            } else {
+                err(`La configuración quedó publicada pero NO desplegada («Publicado; falta desplegar»): producción sigue con la anterior. Reintentá sin otro código con ${cmd("remote autologin deploy")} (o vercel deploy --prod).`);
+            }
             return false;
         }
         updateLast(w.metadata, { state: "deployed_pending_verification", deployed_at: d.now().toISOString() });
@@ -433,7 +440,9 @@ async function publish(d: RemoteAutoLoginDeps, m: MetadataStore, entry: Publicat
             await run();
             i++;
         } catch (e) {
-            d.err(`Falló el paso «${name}» en Vercel: ${toPublicError(e).message}`);
+            const pe = toPublicError(e);
+            d.err(`Falló el paso «${name}» en Vercel: ${pe.message}`);
+            if (pe.human_action) d.err(pe.human_action);
             const state: PublicationState = i === 0 ? "publish_failed" : "publish_incomplete";
             updateLast(m, { state, failed_step: name });
             if (!retried && entry.mode === "enabled") {
@@ -472,7 +481,7 @@ async function publish(d: RemoteAutoLoginDeps, m: MetadataStore, entry: Publicat
 export function pushWebSessionRefusal(profileId: string, err: (s: string) => void = (s) => process.stderr.write(`${s}\n`)): number {
     const cmd = (rest: string) => `${cliCommand()} ${rest} --profile ${profileId}`;
     err("remote push-web-session está retirado (ADR-141): el remoto ya no usa CAMPUS_WEB_SESSION una vez creada su conexión v2, así que publicarla no tendría efecto. No se publicó nada.");
-    err("Para renovar la conexión del remoto: abrí el panel privado /admin/conexion de tu remoto y apretá «Renovar conexión con el Campus».");
+    err("Para renovar la conexión del remoto: abrí el panel privado /admin/conexion de tu remoto y usá «Renovar sesión web» («Enviar código y renovar»).");
     err(`Si el panel no responde (recuperación desde la PC): ${cmd("remote autologin renew")} --redeploy`);
     return 2;
 }
