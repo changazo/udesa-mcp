@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { CampusError } from "../../errors.js";
 import { htmlToText } from "../../domain/html.js";
-import { formatLocal } from "../../util/time.js";
+import { formatLocal, isValidCivilDate, resolveLocalWallTime } from "../../util/time.js";
 import type { IntentContext, Interpretation, ItemVerification, Presence, WriteIntent } from "../intent.js";
 import type { Difference, Plan, PlanDraft, PlanItem } from "../plan.js";
 import { comparable, toHtml, type TextFormat } from "../text.js";
@@ -119,10 +119,19 @@ async function buildSession(input: SessionReq, ctx: IntentContext, undoOf: strin
     if (!cur) throw new CampusError("UNEXPECTED_RESPONSE", "No se reconoció el formulario de edición de la sesión.");
     const html = input.description_html ?? (input.description !== undefined ? toHtml(input.description, "markdown") : undefined);
     const next: SessionValues = { date: input.date ?? cur.date, start: input.start ?? cur.start, end: input.end ?? cur.end, description_html: html ?? cur.description_html };
+    const [y, mo, d] = next.date.split("-").map(Number) as [number, number, number];
+    if (y < 2020 || y > 2100 || !isValidCivilDate(y, mo, d)) {
+        throw new CampusError("WRITE_NOT_ALLOWED", `Fecha inválida: «${next.date}» no existe en el calendario (años válidos 2020–2100).`);
+    }
     if (minutes(next.end) <= minutes(next.start) || minutes(next.start) >= 24 * 60 || minutes(next.end) >= 24 * 60 || Number(next.start.slice(3)) > 59 || Number(next.end.slice(3)) > 59) throw new CampusError("WRITE_NOT_ALLOWED", "Horario inválido: el fin tiene que ser posterior al inicio.");
+    const tz = ctx.profile.read_profile.timezone;
+    const startRes = resolveLocalWallTime({ year: y, month: mo, day: d, hour: Number(next.start.slice(0, 2)), minute: Number(next.start.slice(3, 5)) }, tz, "earlier");
+    const endRes = resolveLocalWallTime({ year: y, month: mo, day: d, hour: Number(next.end.slice(0, 2)), minute: Number(next.end.slice(3, 5)) }, tz, "earlier");
+    if (!startRes.ok || !endRes.ok) {
+        throw new CampusError("WRITE_NOT_ALLOWED", `La fecha/hora «${next.date} ${next.start}-${next.end}» no existe en ${tz} (cambio de horario).`);
+    }
     if (sessionSnap(next) === sessionSnap(cur)) throw new CampusError("WRITE_NOT_ALLOWED", "La sesión ya está así.");
     if (sessions.some((s) => s.session_id !== input.session_id && s.date === next.date && s.start_time === next.start)) throw new CampusError("WRITE_NOT_ALLOWED", "Ya hay otra sesión ese día a esa hora.");
-    const [y, mo, d] = next.date.split("-").map(Number) as [number, number, number];
     const two = (hhmm: string) => [String(Number(hhmm.slice(0, 2))), String(Number(hhmm.slice(3, 5)))];
     const [sh, sm] = two(next.start);
     const [eh, em] = two(next.end);

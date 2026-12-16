@@ -1,4 +1,5 @@
 import { CampusError } from "../errors.js";
+import { isValidCivilDate } from "../util/time.js";
 import { RESOURCE_DISPLAY, SETTINGS_KINDS, URL_DISPLAY, settingFields, type SettingDef } from "./settings-catalog.js";
 import { RESERVED_PARAMS } from "../moodle/functions.js";
 import { rootName } from "../moodle/serialize.js";
@@ -2344,6 +2345,18 @@ export function checkWriteForm(id: string, fields: Record<string, string>, table
     if (missing.length) throw new CampusError("POLICY_DENIED", `${id}: faltan campos ${missing.join(", ")}.`);
     for (const [k, v] of Object.entries(spec.forced ?? {})) {
         if (k in fields && fields[k] !== v) throw new CampusError("POLICY_DENIED", `${id}: ${k} está fijado en ${v}.`);
+    }
+    // Defensa en profundidad: validar fecha civil en cualquier selector `<prefijo>[day|month|year]` activo.
+    for (const k of Object.keys(fields)) {
+        if (!k.endsWith("[day]")) continue;
+        const prefix = k.slice(0, -"[day]".length);
+        if (fields[`${prefix}[enabled]`] === "0") continue;
+        const rawMonth = fields[`${prefix}[month]`];
+        const rawYear = fields[`${prefix}[year]`];
+        if (rawMonth === undefined || rawYear === undefined) continue;
+        if (!isValidCivilDate(Number(rawYear), Number(rawMonth), Number(fields[k]))) {
+            throw new CampusError("POLICY_DENIED", `${id}: ${prefix} contiene una fecha civil inexistente (${rawYear}-${rawMonth}-${fields[k]}).`);
+        }
     }
     return spec;
 }

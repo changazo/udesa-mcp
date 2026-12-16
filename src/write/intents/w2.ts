@@ -3,7 +3,7 @@ import { groupEventsInRange } from "../../domain/calendar-month.js";
 import { CampusError } from "../../errors.js";
 import { hasSubmissionRecord, readUserFlags } from "../../domain/submission-guard.js";
 import { AssignmentsSchema, AssignParticipantsSchema, CommentsSchema, GroupsSchema, SubmissionStatusSchema } from "../../moodle/schemas.js";
-import { formatLocal } from "../../util/time.js";
+import { formatLocal, parseIsoWithOffset, resolveLocalWallTime } from "../../util/time.js";
 import type { IntentContext, Interpretation, ItemVerification, Presence, UndoDraft, WriteIntent } from "../intent.js";
 import type { Difference, ExecutionResult, Plan, PlanDraft, PlanItem } from "../plan.js";
 import { comparable, toHtml, type TextFormat } from "../text.js";
@@ -46,20 +46,24 @@ async function me(ctx: IntentContext) {
     return (await ctx.read.session.verified()).info.userid;
 }
 
-/** Fecha y hora local del perfil (AAAA-MM-DDTHH:MM) o ISO 8601 con zona → segundos Unix. */
+/**
+ * Fecha y hora local del perfil (AAAA-MM-DDTHH:MM) o ISO 8601 con zona → segundos Unix.
+ * Valida calendario civil real antes de convertir (sin desbordamientos 30/2 → 2/3), acota el año
+ * al rango válido de Moodle (2000–2099) y rechaza saltos DST.
+ */
 export function parseLocalDateTime(value: string, tz: string): number | null {
     const local = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})$/.exec(value);
     if (local) {
-        const [y, mo, d, h, mi] = local.slice(1).map(Number) as [number, number, number, number, number];
-        const guess = Date.UTC(y, mo - 1, d, h, mi);
-        if (Number.isNaN(guess)) return null;
-        const offset = formatLocal(new Date(guess), tz).slice(19);
-        const ms = Date.parse(`${value.replace(" ", "T")}:00${offset}`);
-        return Number.isNaN(ms) ? null : Math.floor(ms / 1000);
+        const [year, month, day, hour, minute] = local.slice(1).map(Number) as [number, number, number, number, number];
+        if (year < 2000 || year > 2099) return null;
+        const r = resolveLocalWallTime({ year, month, day, hour, minute, second: 0 }, tz, "earlier");
+        return r.ok ? r.unix : null;
     }
-    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
-    const ms = Date.parse(value);
-    return Number.isNaN(ms) ? null : Math.floor(ms / 1000);
+    const isoYear = /^(\d{4})-/.exec(value);
+    if (!isoYear) return null;
+    const y = Number(isoYear[1]);
+    if (y < 2000 || y > 2099) return null;
+    return parseIsoWithOffset(value, { allowFraction: false });
 }
 
 async function courseEvents(ctx: IntentContext, courseId: number, from: number, to: number, groupId: number): Promise<EventRow[]> {

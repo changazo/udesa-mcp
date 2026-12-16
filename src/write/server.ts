@@ -3,6 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { CampusError, toPublicError } from "../errors.js";
 import type { Logger } from "../util/logger.js";
+import { buildDiagnosticSummary, currentCorrelation, runWithCorrelation } from "../util/correlation.js";
 import { fileParamsMeta, publishOpenAiFileSchemas } from "./chat-files.js";
 import { ElicitationConfirmer, type Confirmer } from "./confirm.js";
 import { resultError, type WriteEngine } from "./engine.js";
@@ -57,15 +58,34 @@ export function registerWriteTools(server: McpServer, deps: WriteServerDeps): Mc
     const run = async (tool: string, fn: () => Promise<unknown>) => {
         const correlation_id = randomUUID();
         const started = Date.now();
-        try {
-            const result = await fn();
-            deps.logger.log("info", "write_tool_call", { tool, correlation_id, outcome: "ok", duration_ms: Date.now() - started });
-            return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-        } catch (e) {
-            const pub = toPublicError(e);
-            deps.logger.log("warn", "write_tool_call", { tool, correlation_id, outcome: pub.code, duration_ms: Date.now() - started });
-            return { isError: true, content: [{ type: "text" as const, text: JSON.stringify({ error: pub, correlation_id }) }] };
-        }
+        return runWithCorrelation(correlation_id, tool, async () => {
+            try {
+                const result = await fn();
+                const ctx = currentCorrelation();
+                deps.logger.log("info", "write_tool_call", {
+                    tool,
+                    correlation_id,
+                    outcome: "ok",
+                    duration_ms: Date.now() - started,
+                    ...(ctx?.calls.length ? { internal_calls: ctx.calls.length } : {}),
+                });
+                return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+            } catch (e) {
+                const pub = toPublicError(e);
+                const diagnostic = buildDiagnosticSummary(currentCorrelation(), pub);
+                deps.logger.log("warn", "write_tool_call", {
+                    tool,
+                    correlation_id,
+                    outcome: pub.code,
+                    duration_ms: Date.now() - started,
+                    ...(diagnostic ? { stage: diagnostic.stage, layer: diagnostic.layer, internal_call_ids: diagnostic.internal_call_ids, ...(diagnostic.truncated ? { truncated: true } : {}) } : {}),
+                });
+                return {
+                    isError: true,
+                    content: [{ type: "text" as const, text: JSON.stringify({ error: pub, correlation_id, ...(diagnostic ? { diagnostic } : {}) }) }],
+                };
+            }
+        });
     };
 
     for (const intent of deps.intents.values()) {

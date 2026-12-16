@@ -146,6 +146,8 @@ async function build(input: Req, ctx: IntentContext, undoOf: string | null): Pro
     if (keys.every((k) => cur.values[k] === want[k])) throw new CampusError("WRITE_NOT_ALLOWED", "La excepción ya está así.");
     const after = { ...cur.values, ...want };
     if (after.open && after.close && after.close <= after.open) throw new CampusError("WRITE_NOT_ALLOWED", "El cierre tiene que ser posterior a la apertura.");
+    if (after.open && after.due && after.due < after.open) throw new CampusError("WRITE_NOT_ALLOWED", "La fecha de entrega no puede ser anterior a la apertura.");
+    if (after.open && after.cutoff && after.cutoff < after.open) throw new CampusError("WRITE_NOT_ALLOWED", "La fecha límite no puede ser anterior a la apertura.");
     if (after.due && after.cutoff && after.cutoff < after.due) throw new CampusError("WRITE_NOT_ALLOWED", "La fecha límite no puede ser anterior a la de entrega.");
     const local = (u: number) => (u ? formatLocal(new Date(u * 1000), tz).slice(0, 16) : "(la de la actividad)");
     const show = (v: Values) => (kind === "quiz" ? { open: local(v.open), close: local(v.close), time_limit_minutes: v.time_limit ? v.time_limit / 60 : "(el de la actividad)", attempts: v.attempts ?? "(los de la actividad)" } : { open: local(v.open), due: local(v.due), cutoff: local(v.cutoff) });

@@ -5,6 +5,7 @@ import { MoodleExceptionSchema } from "../moodle/schemas.js";
 import { flattenParams, type ParamValue } from "../moodle/serialize.js";
 import { readWithLimit, type FetchLike, type TokenSource } from "../moodle/transport.js";
 import type { Logger } from "../util/logger.js";
+import { currentCorrelation, recordInternalCall } from "../util/correlation.js";
 import { checkWriteRest, WRITE_FUNCTIONS, type RestWriteSpec } from "./functions.js";
 
 /**
@@ -133,7 +134,16 @@ export class WriteTransport {
             outcome = e instanceof CampusError ? e.code : "INTERNAL";
             throw e;
         } finally {
-            this.opts.logger.log(outcome === "ok" ? "info" : "warn", "moodle_write_call", { correlation_id: correlationId, wsfunction: "webservice/upload.php", outcome, files: files.length, duration_ms: Date.now() - started });
+            const parent = currentCorrelation();
+            recordInternalCall({ call_id: correlationId, layer: "moodle_write", target: "webservice/upload.php", outcome, ok: outcome === "ok" });
+            this.opts.logger.log(outcome === "ok" ? "info" : "warn", "moodle_write_call", {
+                correlation_id: correlationId,
+                ...(parent ? { parent_correlation_id: parent.correlation_id } : {}),
+                wsfunction: "webservice/upload.php",
+                outcome,
+                files: files.length,
+                duration_ms: Date.now() - started,
+            });
         }
     }
 
@@ -202,7 +212,15 @@ export class WriteTransport {
             outcome = e instanceof WriteUncertainError ? "UNCERTAIN" : e instanceof CampusError ? e.code : "INTERNAL";
             throw e;
         } finally {
-            this.opts.logger.log(outcome === "ok" ? "info" : "warn", "moodle_write_call", { correlation_id: correlationId, wsfunction: fn, outcome, duration_ms: Date.now() - started });
+            const parent = currentCorrelation();
+            recordInternalCall({ call_id: correlationId, layer: "moodle_write", target: fn, outcome, ok: outcome === "ok" });
+            this.opts.logger.log(outcome === "ok" ? "info" : "warn", "moodle_write_call", {
+                correlation_id: correlationId,
+                ...(parent ? { parent_correlation_id: parent.correlation_id } : {}),
+                wsfunction: fn,
+                outcome,
+                duration_ms: Date.now() - started,
+            });
         }
     }
 }

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { z } from "zod";
 import { CampusError, type CampusErrorCode } from "../errors.js";
 import type { Logger } from "../util/logger.js";
+import { currentCorrelation, recordInternalCall } from "../util/correlation.js";
 import { isAllowedFunction, paramPolicyViolation, RESERVED_PARAMS, type AllowedFunction } from "./functions.js";
 import { MoodleExceptionSchema } from "./schemas.js";
 import { flattenParams, rootName, type ParamValue } from "./serialize.js";
@@ -122,8 +123,11 @@ export class MoodleTransport {
             outcome = e instanceof CampusError ? e.code : "INTERNAL";
             throw e;
         } finally {
+            const parent = currentCorrelation();
+            recordInternalCall({ call_id: correlationId, layer: "moodle_rest", target: fn, outcome, ok: outcome === "ok" });
             this.opts.logger.log(outcome === "ok" ? "info" : "warn", "moodle_call", {
                 correlation_id: correlationId,
+                ...(parent ? { parent_correlation_id: parent.correlation_id } : {}),
                 wsfunction: fn,
                 outcome,
                 duration_ms: Date.now() - started,
@@ -214,6 +218,7 @@ export class MoodleTransport {
      */
     async download(rawUrl: string, maxBytes: number): Promise<{ bytes: Uint8Array; contentType: string | null }> {
         let url = this.normalizeFileUrl(rawUrl);
+        const correlationId = randomUUID();
         const started = Date.now();
         let outcome = "ok";
         try {
@@ -266,7 +271,14 @@ export class MoodleTransport {
             outcome = e instanceof CampusError ? e.code : "INTERNAL";
             throw e;
         } finally {
-            this.opts.logger.log(outcome === "ok" ? "info" : "warn", "moodle_download", { outcome, duration_ms: Date.now() - started });
+            const parent = currentCorrelation();
+            recordInternalCall({ call_id: correlationId, layer: "moodle_rest", target: "pluginfile", outcome, ok: outcome === "ok" });
+            this.opts.logger.log(outcome === "ok" ? "info" : "warn", "moodle_download", {
+                correlation_id: correlationId,
+                ...(parent ? { parent_correlation_id: parent.correlation_id } : {}),
+                outcome,
+                duration_ms: Date.now() - started,
+            });
         }
     }
 

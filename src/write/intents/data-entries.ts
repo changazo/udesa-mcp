@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { CampusError } from "../../errors.js";
+import { isValidCivilDate } from "../../util/time.js";
 import type { IntentContext, Interpretation, ItemVerification, Presence, WriteIntent } from "../intent.js";
 import type { Difference, Plan, PlanDraft, PlanItem } from "../plan.js";
 import { comparable, toHtml } from "../text.js";
@@ -152,8 +153,9 @@ async function build(input: Req, ctx: IntentContext, undoOf: string | null): Pro
             if (!chosen.length || bad.length) throw new CampusError("WRITE_NOT_ALLOWED", `«${name}»: opciones válidas: ${allowed.join(" | ")}.`);
             v = [...new Set(chosen)].join("##");
         } else if (f.type === "date") {
-            const ok = /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(`${v}T12:00:00Z`)) && new Date(`${v}T12:00:00Z`).toISOString().slice(0, 10) === v;
-            if (!ok) throw new CampusError("WRITE_NOT_ALLOWED", `«${name}» tiene que ser una fecha AAAA-MM-DD.`);
+            const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v);
+            const ok = !!dm && Number(dm[1]) >= 1970 && Number(dm[1]) <= 2099 && isValidCivilDate(Number(dm[1]), Number(dm[2]), Number(dm[3]));
+            if (!ok) throw new CampusError("WRITE_NOT_ALLOWED", `«${name}» tiene que ser una fecha AAAA-MM-DD válida (1970–2099).`);
         } else if ((f.type === "menu" || f.type === "radiobutton") && !(f.param1 ?? "").split(/\r?\n/).map((o) => o.trim()).includes(v)) throw new CampusError("WRITE_NOT_ALLOWED", `«${name}» tiene que ser una de sus opciones: ${(f.param1 ?? "").split(/\r?\n/).join(" | ")}.`);
         raw[String(f.id)] = v;
     }

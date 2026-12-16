@@ -377,7 +377,12 @@ export class WriteEngine {
 
     private async loadVerified(planId: string): Promise<StoredPlan> {
         const sp = await this.deps.store.loadPlan(planId);
-        if (!sp) throw new CampusError("RESOURCE_OUT_OF_SCOPE", `No existe el plan ${planId} en este perfil.`);
+        if (!sp) {
+            throw new CampusError("RESOURCE_OUT_OF_SCOPE", `No existe el plan ${planId} en este perfil.`, {
+                humanAction: "Verificá el plan_id o consultá las acciones recientes con campus_list_write_actions.",
+                details: { stage: "plan_lookup", plan_id: planId },
+            });
+        }
         const intact = sp.plan?.plan_id === planId && sp.plan.profile_id === this.deps.profile.profile_id && planHash(sp.plan) === sp.hash && (await this.deps.signer.verify(planId, sp.hash, sp.mac));
         if (!intact) throw new CampusError("POLICY_DENIED", "El plan fue alterado fuera del servidor (hash o firma no coinciden): no se ejecuta. Volvé a planificar.");
         return sp;
@@ -427,15 +432,44 @@ export class WriteEngine {
     /** Estado del plan que impide ejecutarlo, como error tipado. */
     private async assertExecutable(sp: StoredPlan) {
         const st = sp.state;
+        const planId = sp.plan.plan_id;
         if (st.status === "ejecutado") {
-            throw new CampusError("PLAN_ALREADY_EXECUTED", "El plan ya se ejecutó: no se vuelve a escribir. Este es el resultado de entonces.", { details: { previous_result: st.result ?? null } });
+            throw new CampusError("PLAN_ALREADY_EXECUTED", "El plan ya se ejecutó: no se vuelve a escribir. Este es el resultado de entonces.", {
+                humanAction: "Consultá el comprobante anterior con campus_get_plan (es un resultado anterior, nunca una nueva ejecución).",
+                details: {
+                    stage: "plan_state",
+                    plan_id: planId,
+                    state: "ejecutado",
+                    is_new_execution: false,
+                    inspect_tool: "campus_get_plan",
+                    previous_result: st.result ?? null,
+                },
+            });
         }
-        if (st.status === "rechazado") throw new CampusError("CONFIRMATION_REQUIRED", "El humano rechazó este plan. Si corresponde, armá uno nuevo.", { details: { rejected: true } });
-        if (st.status === "obsoleto") throw new CampusError("PLAN_STALE", "El plan quedó obsoleto (cambió el estado en el Campus). Volvé a planificar.");
-        if (st.status === "en_ejecucion" || (await this.deps.store.isClaimed(sp.plan.plan_id))) {
-            throw new CampusError("PLAN_ALREADY_EXECUTED", "El plan ya está en ejecución o su ejecución se interrumpió: no se reenvía. Revisá el estado con campus_get_plan y el Campus.", { details: { state: "en_ejecucion_o_interrumpido" } });
+        if (st.status === "rechazado") {
+            throw new CampusError("CONFIRMATION_REQUIRED", "El humano rechazó este plan. Si corresponde, armá uno nuevo.", {
+                humanAction: "Armá un plan nuevo si corresponde.",
+                details: { stage: "plan_state", plan_id: planId, rejected: true },
+            });
         }
-        if (this.now().getTime() > Date.parse(sp.plan.expires_at)) throw new CampusError("PLAN_EXPIRED", `El plan venció a las ${sp.plan.expires_at} (15 minutos). Volvé a planificar.`);
+        if (st.status === "obsoleto") {
+            throw new CampusError("PLAN_STALE", "El plan quedó obsoleto (cambió el estado en el Campus). Volvé a planificar.", {
+                humanAction: "Consultá el detalle con campus_get_plan y armá un plan nuevo si seguís queriendo aplicar el cambio.",
+                details: { stage: "plan_preconditions", plan_id: planId, state: "obsoleto", is_new_execution: false, inspect_tool: "campus_get_plan" },
+            });
+        }
+        if (st.status === "en_ejecucion" || (await this.deps.store.isClaimed(planId))) {
+            throw new CampusError("PLAN_ALREADY_EXECUTED", "El plan ya está en ejecución o su ejecución se interrumpió: no se reenvía. Revisá el estado con campus_get_plan y el Campus.", {
+                humanAction: "Consultá campus_get_plan y verificá el estado real en el Campus antes de volver a planificar.",
+                details: { stage: "plan_claim", plan_id: planId, state: "en_ejecucion_o_interrumpido", is_new_execution: false, inspect_tool: "campus_get_plan" },
+            });
+        }
+        if (this.now().getTime() > Date.parse(sp.plan.expires_at)) {
+            throw new CampusError("PLAN_EXPIRED", `El plan venció a las ${sp.plan.expires_at} (15 minutos). Volvé a planificar.`, {
+                humanAction: "Armá un plan nuevo para obtener precondiciones vigentes.",
+                details: { stage: "plan_expiry", plan_id: planId, expires_at: sp.plan.expires_at },
+            });
+        }
     }
 
     private async assertDailyLimits(plan: Plan) {
@@ -566,7 +600,10 @@ export class WriteEngine {
         const plan = sp.plan;
         const planId = plan.plan_id;
         if (!(await this.deps.store.claim(planId, this.now().toISOString()))) {
-            throw new CampusError("PLAN_ALREADY_EXECUTED", "Otra ejecución tomó este plan: no se vuelve a escribir.", { details: { state: "en_ejecucion_o_interrumpido" } });
+            throw new CampusError("PLAN_ALREADY_EXECUTED", "Otra ejecución tomó este plan: no se vuelve a escribir.", {
+                humanAction: "Consultá campus_get_plan y verificá el estado real en el Campus antes de volver a planificar.",
+                details: { stage: "plan_claim", plan_id: planId, state: "en_ejecucion_o_interrumpido", is_new_execution: false, inspect_tool: "campus_get_plan" },
+            });
         }
         await this.setState(planId, { status: "en_ejecucion", updated_at: this.now().toISOString() });
 
@@ -586,7 +623,10 @@ export class WriteEngine {
         if (changed.length) {
             await this.setState(planId, { status: "obsoleto", updated_at: this.now().toISOString(), note: `Cambió: ${changed.map((c) => c.key).join(", ")}` });
             await this.audit({ event: "plan_stale", plan_id: planId, plan_hash: sp.hash, changed: changed.map((c) => c.key), client });
-            throw new CampusError("PLAN_STALE", "El estado en el Campus cambió entre el plan y la ejecución: no se escribió nada. Volvé a planificar.", { details: { changed } });
+            throw new CampusError("PLAN_STALE", "El estado en el Campus cambió entre el plan y la ejecución: no se escribió nada. Volvé a planificar.", {
+                humanAction: "Consultá el detalle con campus_get_plan y armá un plan nuevo si seguís queriendo aplicar el cambio.",
+                details: { stage: "plan_preconditions", plan_id: planId, state: "obsoleto", is_new_execution: false, inspect_tool: "campus_get_plan", changed },
+            });
         }
 
         // Archivos del plan: tienen que ser los mismos que vio el humano (por hash), antes de escribir nada.
@@ -604,6 +644,10 @@ export class WriteEngine {
             if (e instanceof CampusError && e.code === "PLAN_STALE") {
                 await this.setState(planId, { status: "obsoleto", updated_at: this.now().toISOString(), note: e.message });
                 await this.audit({ event: "plan_stale", plan_id: planId, plan_hash: sp.hash, changed: ["archivos"], client });
+                throw new CampusError("PLAN_STALE", e.message, {
+                    humanAction: "Consultá el detalle con campus_get_plan y volvé a planificar con los archivos actuales.",
+                    details: { ...(e.details ?? {}), stage: "plan_preconditions", plan_id: planId, state: "obsoleto", is_new_execution: false, inspect_tool: "campus_get_plan" },
+                });
             }
             throw e;
         }

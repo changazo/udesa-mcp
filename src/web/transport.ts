@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { CampusError } from "../errors.js";
+import { currentCorrelation, recordInternalCall } from "../util/correlation.js";
 import type { FetchLike } from "../moodle/transport.js";
 import { readWithLimit } from "../moodle/transport.js";
 import type { Logger } from "../util/logger.js";
@@ -240,10 +242,31 @@ export class WebTransport {
 
     async send(url: URL, init: RequestInit, timeoutMs?: number): Promise<Response> {
         const headers = { ...((init.headers as Record<string, string> | undefined) ?? {}), "user-agent": this.opts.userAgent ?? webUserAgent("local") };
+        const callId = randomUUID();
+        const parent = currentCorrelation();
+        const started = Date.now();
+        let outcome = "ok";
+        let ok = false;
         try {
-            return await this.fetchImpl(url, { ...init, headers, redirect: "manual", signal: AbortSignal.timeout(timeoutMs ?? this.opts.timeoutMs) });
+            const res = await this.fetchImpl(url, { ...init, headers, redirect: "manual", signal: AbortSignal.timeout(timeoutMs ?? this.opts.timeoutMs) });
+            outcome = `http_${res.status}`;
+            ok = res.status < 400;
+            return res;
         } catch (e) {
+            outcome = "NETWORK_ERROR";
+            ok = false;
             throw new CampusError("NETWORK_ERROR", `No se pudo contactar al Campus (web): ${e instanceof Error ? e.name : "error"}.`);
+        } finally {
+            recordInternalCall({ call_id: callId, layer: "moodle_web", target: url.pathname, outcome, ok });
+            if (parent) {
+                this.opts.logger.log(ok ? "info" : "warn", "moodle_web_call", {
+                    correlation_id: callId,
+                    parent_correlation_id: parent.correlation_id,
+                    path: url.pathname,
+                    outcome,
+                    duration_ms: Date.now() - started,
+                });
+            }
         }
     }
 

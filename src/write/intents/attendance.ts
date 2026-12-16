@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isValidCivilDate, resolveLocalWallTime } from "../../util/time.js";
 import { CampusError } from "../../errors.js";
 import { parseManagedSessions, parseRecordedStatuses, parseSessionRoster } from "../../domain/attendance.js";
 import { MobileContentSchema } from "../../moodle/schemas.js";
@@ -281,10 +282,19 @@ export const addSessionIntent: WriteIntent<typeof sessionShape> = {
     ...common,
     async plan(input, ctx) {
         await attendanceModule(ctx, input.course_id, input.course_module_id);
+        const tz = ctx.profile.read_profile.timezone;
         const [y, mo, d] = input.date.split("-").map(Number) as [number, number, number];
         const [sh, sm] = input.start.split(":").map(Number) as [number, number];
         const [eh, em] = input.end.split(":").map(Number) as [number, number];
+        if (y < 2020 || y > 2100 || !isValidCivilDate(y, mo, d)) {
+            throw new CampusError("WRITE_NOT_ALLOWED", `Fecha inválida: «${input.date}» no existe en el calendario (años válidos 2020–2100).`);
+        }
         if (sh > 23 || eh > 23 || sm > 59 || em > 59 || eh * 60 + em <= sh * 60 + sm) throw new CampusError("WRITE_NOT_ALLOWED", "Horario inválido: el fin tiene que ser posterior al inicio.");
+        const startResolved = resolveLocalWallTime({ year: y, month: mo, day: d, hour: sh, minute: sm }, tz, "earlier");
+        const endResolved = resolveLocalWallTime({ year: y, month: mo, day: d, hour: eh, minute: em }, tz, "earlier");
+        if (!startResolved.ok || !endResolved.ok) {
+            throw new CampusError("WRITE_NOT_ALLOWED", `La fecha/hora «${input.date} ${input.start}-${input.end}» no existe en ${tz} (cambio de horario).`);
+        }
         const existing = await sessionsOf(ctx, input.course_module_id);
         if (existing.some((s) => s.date === input.date && s.start_time === input.start)) throw new CampusError("WRITE_NOT_ALLOWED", "Ya hay una sesión ese día a esa hora.");
         const html = input.description ? toHtml(input.description, "markdown") : "";

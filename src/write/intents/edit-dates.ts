@@ -100,6 +100,8 @@ function assertOrder(kind: Kind, v: Record<string, number>) {
     const bad = (a: string, b: string) => v[a]! && v[b]! && v[b]! < v[a]!;
     if (kind === "assign") {
         if (bad("allowsubmissionsfromdate", "duedate")) throw new CampusError("WRITE_NOT_ALLOWED", "El vencimiento no puede ser anterior a la apertura de entregas.");
+        if (bad("allowsubmissionsfromdate", "cutoffdate")) throw new CampusError("WRITE_NOT_ALLOWED", "La fecha límite no puede ser anterior a la apertura de entregas.");
+        if (bad("allowsubmissionsfromdate", "gradingduedate")) throw new CampusError("WRITE_NOT_ALLOWED", "El recordatorio de calificación no puede ser anterior a la apertura de entregas.");
         if (bad("duedate", "cutoffdate")) throw new CampusError("WRITE_NOT_ALLOWED", "La fecha límite no puede ser anterior al vencimiento.");
         if (bad("duedate", "gradingduedate")) throw new CampusError("WRITE_NOT_ALLOWED", "El recordatorio de calificación no puede ser anterior al vencimiento.");
     } else {

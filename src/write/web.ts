@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { CampusError } from "../errors.js";
 import { decodeEntities } from "../domain/html.js";
 import { inspectPage, type WebOperation, type WebTransport } from "../web/transport.js";
 import type { Logger } from "../util/logger.js";
+import { currentCorrelation, recordInternalCall } from "../util/correlation.js";
 import { checkWriteAjax, checkWriteForm, checkWriteFormQuery, WRITE_AJAX_METHODS, WRITE_WEB_FORMS, WRITE_WEB_READS, type AjaxWriteSpec, type WebFormWriteSpec } from "./functions.js";
 import { WriteUncertainError } from "./transport.js";
 
@@ -192,7 +194,16 @@ export class WebWriter {
             throw e;
         } finally {
             await this.close(op);
-            this.logger.log(outcome === "ok" ? "info" : "warn", "moodle_write_form", { form: formId, outcome, duration_ms: Date.now() - started });
+            const callId = randomUUID();
+            const parent = currentCorrelation();
+            recordInternalCall({ call_id: callId, layer: "moodle_web", target: `form:${formId}`, outcome, ok: outcome === "ok" });
+            this.logger.log(outcome === "ok" ? "info" : "warn", "moodle_write_form", {
+                correlation_id: callId,
+                ...(parent ? { parent_correlation_id: parent.correlation_id } : {}),
+                form: formId,
+                outcome,
+                duration_ms: Date.now() - started,
+            });
         }
     }
 
@@ -281,7 +292,17 @@ export class WebWriter {
             throw e;
         } finally {
             await this.close(op);
-            this.logger.log(outcome === "ok" ? "info" : "warn", "moodle_write_ajax", { method, action: typeof args.action === "string" ? args.action : null, outcome, duration_ms: Date.now() - started });
+            const callId = randomUUID();
+            const parent = currentCorrelation();
+            recordInternalCall({ call_id: callId, layer: "moodle_web", target: `ajax:${method}`, outcome, ok: outcome === "ok" });
+            this.logger.log(outcome === "ok" ? "info" : "warn", "moodle_write_ajax", {
+                correlation_id: callId,
+                ...(parent ? { parent_correlation_id: parent.correlation_id } : {}),
+                method,
+                action: typeof args.action === "string" ? args.action : null,
+                outcome,
+                duration_ms: Date.now() - started,
+            });
         }
     }
 }

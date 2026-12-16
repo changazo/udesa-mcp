@@ -244,6 +244,7 @@ export class FakeMoodle {
                         "mod_assign_get_submissions",
                         "mod_assign_get_submission_status",
                         "core_calendar_get_calendar_events",
+                        "core_calendar_get_calendar_monthly_view",
                         "mod_page_get_pages_by_courses",
                         "mod_url_get_urls_by_courses",
                         "mod_resource_get_resources_by_courses",
@@ -563,6 +564,8 @@ export class FakeMoodle {
                     warnings: [],
                 });
             }
+            case "core_calendar_get_calendar_monthly_view":
+                return json({ weeks: [] });
             case "mod_page_get_pages_by_courses":
                 return json({ pages: [
                     { id: 1201, coursemodule: 9201, course: COURSE, name: "Reglas de la cursada", intro: "", content: `<h2>Reglas</h2><p>Asistencia mínima 75%.</p><p>${"Detalle. ".repeat(200)}</p>`, contentformat: 1, timemodified: NOW_UNIX - 5000 },

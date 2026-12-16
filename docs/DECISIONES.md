@@ -154,6 +154,7 @@ Estado de cada decisión. El estatus completo está en la línea **Estatus** de 
 | [142](#adr-142--conexión-web-del-mcp-local-con-el-modelo-del-remoto) | Conexión web del MCP local con el modelo del remoto | adoptada |
 | [143](#adr-143--foros-período-de-visualización-y-enviar-sin-demora) | Foros: período de visualización y «enviar sin demora» | adoptada; validada en real |
 | [144](#adr-144--recuperación-guiada-de-la-conexión-panel-precedencia-y-cli-vercel) | Recuperación guiada de la conexión (panel, precedencia y CLI Vercel) | adoptada; validada en real |
+| [145](#adr-145--validación-temporal-civil-diagnóstico-correlacionado-y-lecturas-parciales-honestas) | Validación temporal civil, diagnóstico correlacionado y lecturas parciales honestas | adoptada; validada en real |
 
 ## ADR-001 · Ubicación y alcance del runtime
 
@@ -2946,3 +2947,25 @@ Además, `fake-forum` simula `/mod/forum/post.php`.
    - Al aplicar en producción, contrasta el despliegue activo (fuente A, enriquecido con `vercel inspect` y detectando despliegues `BUILDING`/`QUEUED` en curso) con el checkout (fuente B): si difieren, reconstruye A por ID (`vercel redeploy <id> --target production --non-interactive`) sin publicar B, respetando la excepción documentada de Vercel para despliegues *prebuilt*, y se detiene si aparece un despliegue concurrente C antes o después de la ejecución. Nunca declara «Conexión verificada» desde la CLI.
 
 **Tests:** `tests/remote/guided-recovery.test.ts` y `tests/unit/remote-push-token.test.ts`, más toda la suite existente de conexión y panel.
+
+## ADR-145 · Validación temporal civil, diagnóstico correlacionado y lecturas parciales honestas
+
+**Fecha:** 2026-12-16 · **Estatus:** adoptada; validada en real · **Origen:** desbordamientos de fechas inexistentes en lecturas y planificación (`30/2 → 2/3`), pérdida de resultados válidos ante fallos parciales en recursos/resumen/anuncios y necesidad de aislar la traducción de errores MCP de punta a punta.
+
+**Decisión:**
+1. **Validación temporal civil compartida (`src/util/time.ts`, `src/write/local-time.ts`, intenciones de fechas/eventos/asistencia/overrides, `src/write/functions.ts`, `src/domain/attendance.ts`, `src/domain/campus-service.ts`):**
+   - `isValidCivilDate`, `isValidCivilTime`, `parseOffsetMinutes`, `resolveLocalWallTime` y `parseIsoWithOffset` validan año (`1..9999`), mes, día, hora y offset reales **antes** de convertir a segundos Unix (evitando el desbordamiento de `Date.UTC` para años `0..99` y rechazando husos horarios inválidos). Rechazan `2026-02-30`, `2026-04-31`, `2025-02-29` y rangos invertidos (incluido `campus_get_attendance` y pares `open <= due/cutoff/grading_due`) y preservan `29/2` en años bisiestos.
+   - En zonas con horario de verano (DST), las horas locales explícitas inexistentes por salto adelante (*spring-forward gap*) se rechazan siempre; las horas ambiguas por atraso (*fall-back*) se resuelven con política determinista explícita (`"earlier"`) sin alterar la zona del perfil. En `parseSince("AAAA-MM-DD", tz)` cuando la medianoche local cae en un salto DST, se resuelve al primer instante civil válido del día.
+   - Ninguna intención de escritura (incluidos selectores `[day|month|year]` en `checkWriteForm`) arma un plan ejecutable ni emite una mutación para una fecha inexistente.
+2. **Diagnóstico correlacionado sin IDs paralelos (`src/util/correlation.ts`, `src/mcp/server.ts`, `src/write/server.ts`, transportes REST/descarga/escritura/web y almacén de escritura):**
+   - Se reutiliza el `correlation_id` generado por los wrappers MCP mediante `AsyncLocalStorage` (sin inventar IDs cuando una solicitud nunca llegó al servidor). Los logs de llamadas internas incluyen `parent_correlation_id` y las respuestas de error adjuntan `diagnostic: { stage, layer, internal_call_ids, truncated? }` sin payloads, credenciales ni datos personales.
+   - `buildDiagnosticSummary` atribuye la capa a la última llamada interna **fallida** (`!ok`); los errores de dominio/política/validación local quedan en `layer: "mcp_server"`, y los fallos del almacén de escrituras en `layer: "write_store"`.
+   - Se enriquecen simétricamente `human_action` y `details` en `PLAN_ALREADY_EXECUTED`, `PLAN_STALE`, planes reclamados, `plan_id` inexistentes y redirecciones de `campus_get_activity_content` (`recommended_tool: "campus_get_page"`).
+3. **Lecturas parciales y continuación verificable (`src/domain/campus-service.ts`):**
+   - Cobertura aditiva por componente (`coverage.components`: `complete`, `empty_confirmed`, `partial`, `failed`, `not_checked`, con `count`, `error_code` y `reason`) y aborto fail-closed ante `GLOBAL_ABORT_CODES` (`AUTH_REQUIRED`, `AUTH_REJECTED`, `IDENTITY_MISMATCH`, `POLICY_DENIED`, `RESOURCE_OUT_OF_SCOPE`, `SECRET_STORE_UNAVAILABLE`, `CONFIG_INVALID`).
+   - `campus_list_resources`: ejecuta `pages`, `urls` y `files` en forma independiente tras validar permisos e identidad; conserva subresultados válidos si falla 1 o 2 fuentes (`coverage.complete: false`), falla cerrado si fallan las 3 o falla autorización/identidad global.
+   - `campus_get_course_overview`: consulta los tipos en paralelo acotado ensamblando en orden determinista; conserva tipos ya leídos también ante `NETWORK_ERROR` de otro tipo, y falla cerrado si fallan todos o la autorización global.
+   - `campus_list_events` y `campus_get_course_updates`: marcan `coverage.complete: false` ante fallos en grupos/vista mensual (propagando cobertura parcial a `campus_list_pending` y `campus_list_attendance_sessions`) o advertencias de módulos no soportados (conservando el listado completo en `coverage.detail.omitted`). `source.wsfunctions` refleja únicamente funciones ejecutadas con éxito.
+   - `campus_list_announcements`: ante un fallo en página > 0 tras leer un prefijo autorizado, conserva el prefijo con `coverage.complete: false`, `has_more: null`, `next_cursor: null`, `cursor_kind: "retry_after_failure"` y `retry_cursor` estrictamente validado y vinculado al contexto original, realineando ante corrimientos y borrados en cortes `offset > 0`.
+
+**Tests:** `tests/unit/temporal-validation.test.ts`, `tests/integration/diagnostic-isolation.test.ts`, `tests/integration/partial-reads.test.ts`, más toda la suite existente.

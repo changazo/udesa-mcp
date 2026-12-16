@@ -174,6 +174,7 @@ export const assignOverrideIntent: WriteIntent<typeof shape> = {
         }
         if ((Object.keys(values) as Key[]).every((k) => Math.floor(values[k] / 60) === Math.floor(a.values[k] / 60))) throw new CampusError("WRITE_NOT_ALLOWED", "Las fechas pedidas son las de la tarea: no hace falta una excepción.");
         if (values.allowsubmissionsfromdate && values.duedate && values.duedate < values.allowsubmissionsfromdate) throw new CampusError("WRITE_NOT_ALLOWED", "El vencimiento no puede ser anterior a la apertura.");
+        if (values.allowsubmissionsfromdate && values.cutoffdate && values.cutoffdate < values.allowsubmissionsfromdate) throw new CampusError("WRITE_NOT_ALLOWED", "La fecha límite no puede ser anterior a la apertura.");
         if (values.duedate && values.cutoffdate && values.cutoffdate < values.duedate) throw new CampusError("WRITE_NOT_ALLOWED", "La fecha límite no puede ser anterior al vencimiento.");
 
         const ids = await overrideIds(ctx, a.cmid, mode);

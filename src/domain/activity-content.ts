@@ -163,7 +163,12 @@ export async function readActivityContent(d: ActivityContentDeps, input: Activit
     const contents = await d.call("core_course_get_contents", { courseid: courseId }, ModulesSchema);
     const m = contents.flatMap((s) => s.modules).find((x) => x.id === input.course_module_id);
     if (!m) throw new CampusError("RESOURCE_OUT_OF_SCOPE", `La actividad ${input.course_module_id} no es del curso ${courseId}.`);
-    if (ELSEWHERE[m.modname]) throw new CampusError("UNSUPPORTED_CONTENT", `Para ${m.modname} usá ${ELSEWHERE[m.modname]}.`);
+    if (ELSEWHERE[m.modname]) {
+        throw new CampusError("UNSUPPORTED_CONTENT", `Para ${m.modname} usá ${ELSEWHERE[m.modname]}.`, {
+            humanAction: `Usá ${ELSEWHERE[m.modname]} para consultar este módulo (${m.modname}).`,
+            details: { stage: "activity_content_dispatch", module_type: m.modname, recommended_tool: ELSEWHERE[m.modname] },
+        });
+    }
     if (input.attempt_id !== undefined && m.modname !== "h5pactivity") throw new CampusError("UNSUPPORTED_CONTENT", "attempt_id sólo aplica a actividades H5P (h5pactivity).");
     if (NO_SERVICE.has(m.modname)) throw new CampusError("UNSUPPORTED_CONTENT", `El servicio móvil no ofrece una lectura del contenido de ${m.modname}. Su descripción y fechas están en campus_get_course.`);
     const offset = Math.max(0, Number(input.cursor ?? 0) || 0);

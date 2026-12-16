@@ -2,6 +2,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { CampusError } from "../errors.js";
+import { recordInternalCall } from "../util/correlation.js";
 import { redact } from "../util/redact.js";
 import type { FailureRecord, FailureScope } from "./brake.js";
 import type { StoredPlan } from "./plan.js";
@@ -372,14 +373,19 @@ export class UpstashKv implements KvClient {
     ) {}
 
     async cmd(args: (string | number)[]): Promise<unknown> {
+        const op = String(args[0] ?? "kv").toUpperCase();
         let res: Response;
         try {
             res = await this.fetchImpl(this.url, { method: "POST", headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json" }, body: JSON.stringify(args), signal: AbortSignal.timeout(10_000) });
         } catch {
-            throw new CampusError("SERVICE_UNAVAILABLE", "No se pudo hablar con el almacén de escrituras (KV).");
+            recordInternalCall({ call_id: randomUUID(), layer: "write_store", target: `kv:${op}`, outcome: "SERVICE_UNAVAILABLE", ok: false });
+            throw new CampusError("SERVICE_UNAVAILABLE", "No se pudo hablar con el almacén de escrituras (KV).", { details: { layer: "write_store", stage: `kv:${op}` } });
         }
         const body = (await res.json().catch(() => null)) as { result?: unknown; error?: string } | null;
-        if (!res.ok || !body || body.error) throw new CampusError("SERVICE_UNAVAILABLE", `El almacén de escrituras (KV) respondió con error${res.ok ? "" : ` HTTP ${res.status}`}.`);
+        if (!res.ok || !body || body.error) {
+            recordInternalCall({ call_id: randomUUID(), layer: "write_store", target: `kv:${op}`, outcome: `http_${res.status}`, ok: false });
+            throw new CampusError("SERVICE_UNAVAILABLE", `El almacén de escrituras (KV) respondió con error${res.ok ? "" : ` HTTP ${res.status}`}.`, { details: { layer: "write_store", stage: `kv:${op}` } });
+        }
         return body.result ?? null;
     }
 }

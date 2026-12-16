@@ -61,7 +61,7 @@ import { hasSubmissionRecord, NO_SUBMISSION_WARNING, readUserFlags } from "./sub
 import { parseQuestionXml } from "./question-xml.js";
 import { parseLogCsv, parseParticipationHtml, parseResponsesCsv, type LogEvent } from "./reports.js";
 import { buildHistory } from "./submission-history.js";
-import { parseSince, sourceDate, type SourceDate } from "../util/time.js";
+import { isValidCivilDate, parseSince, sourceDate, type SourceDate } from "../util/time.js";
 import { classifyFile, decodeTextWithInfo, notebookToMarkdown, sniffImage, SUPPORTED_DESCRIPTION, type FileKind } from "../documents/formats.js";
 import { extractOfficeMedia } from "../documents/office-media.js";
 import { extractOfficeText, officeKind } from "../documents/office.js";
@@ -105,6 +105,15 @@ export interface CoverageDetail {
     omitted?: { what: string; count: number | null; reason: string }[];
 }
 
+export type ComponentStatus = "complete" | "empty_confirmed" | "partial" | "failed" | "not_checked";
+
+export interface ComponentCoverage {
+    status: ComponentStatus;
+    count?: number | null;
+    error_code?: string | null;
+    reason?: string | null;
+}
+
 export interface Coverage {
     complete: boolean;
     consistency: "best_effort";
@@ -112,6 +121,14 @@ export interface Coverage {
     has_more: boolean | null;
     next_cursor: string | null;
     truncation_reason: string | null;
+    /** Distingue paginación normal de un cursor de reintento tras fallo en medio del recorrido (Parte II §4). */
+    cursor_kind?: "pagination" | "retry_after_failure" | null;
+    /** Presente sólo cuando el cursor apunta al primer tramo no confirmado tras un fallo parcial. */
+    retry_cursor?: string | null;
+    /** true si se detectó corrimiento de offsets entre páginas o llamadas. */
+    inconsistent?: boolean;
+    /** Cobertura aditiva por componente independiente (nunca truncada por límites de advertencias). */
+    components?: Record<string, ComponentCoverage>;
     detail?: CoverageDetail;
 }
 
@@ -207,6 +224,10 @@ interface AnnouncementCursor {
     o: number;
     s: number | null;
     l: number;
+    /** 1 = cursor de reintento tras fallo en medio de la paginación; ausente/0 = paginación normal. */
+    k?: number;
+    /** ID de la última discusión vista antes de este corte (para detectar corrimientos de offset). */
+    b?: number;
 }
 
 interface DiscussionCursor {
@@ -220,6 +241,15 @@ interface DiscussionCursor {
 }
 
 const PER_PAGE = 25;
+const GLOBAL_ABORT_CODES = new Set([
+    "AUTH_REQUIRED",
+    "AUTH_REJECTED",
+    "IDENTITY_MISMATCH",
+    "POLICY_DENIED",
+    "RESOURCE_OUT_OF_SCOPE",
+    "SECRET_STORE_UNAVAILABLE",
+    "CONFIG_INVALID",
+]);
 const NEWS_NAME_HINT = /\b(avisos?|anuncios?|novedades|news|announcements?)\b/i;
 
 export interface ServiceDeps {
@@ -608,19 +638,34 @@ export class CampusService {
     async listAnnouncements(input: { course_id: number; since?: string; cursor?: string; limit?: number; forum_id?: number }): Promise<SourceResult<{ forum: { forum_id: number; course_module_id: number | null; name: string | null }; announcements: AnnouncementOut[] }>> {
         const courseId = input.course_id;
         await this.assertCourse(courseId);
+        await this.deps.session.verified();
         const startedAt = this.now();
-        const limit = Math.min(Math.max(input.limit ?? 10, 1), 50);
+        let limit = Math.min(Math.max(input.limit ?? 10, 1), 50);
         let page = 0;
         let offset = 0;
         let since: number | null = null;
         let forumId: number;
+        let cursorBoundaryId: number | null = null;
+        let resumedFromFailure = false;
 
         if (input.cursor) {
-            const c = decodeCursor<AnnouncementCursor>(input.cursor);
+            const c = parseAnnouncementCursor(input.cursor);
             if (c.c !== courseId || (input.forum_id !== undefined && input.forum_id !== c.f)) {
                 throw new CampusError("RESOURCE_OUT_OF_SCOPE", "El cursor no corresponde a este curso o foro.");
             }
-            ({ p: page, o: offset, s: since, f: forumId } = c);
+            if (input.limit !== undefined && Math.min(Math.max(input.limit, 1), 50) !== c.l) {
+                throw new CampusError("POLICY_DENIED", "El cursor corresponde a otro límite; iniciá la consulta sin cursor si cambiás los filtros.");
+            }
+            if (input.since !== undefined) {
+                const parsedSince = parseSince(input.since, this.p.timezone);
+                if (parsedSince === null) throw new CampusError("POLICY_DENIED", "since debe ser AAAA-MM-DD o fecha-hora ISO 8601 con zona (Z o ±HH:MM).");
+                if (parsedSince !== c.s) {
+                    throw new CampusError("POLICY_DENIED", "El cursor corresponde a otro filtro since; iniciá la consulta sin cursor si cambiás los filtros.");
+                }
+            }
+            ({ p: page, o: offset, s: since, f: forumId, l: limit } = c);
+            cursorBoundaryId = typeof c.b === "number" && c.b > 0 ? c.b : null;
+            resumedFromFailure = c.k === 1;
         } else {
             if (input.since !== undefined) {
                 since = parseSince(input.since, this.p.timezone);
@@ -637,6 +682,7 @@ export class CampusService {
                 forumId = res.forum_id;
             }
         }
+        // Revalidación obligatoria de permisos y alcance del foro (un cursor nunca saltea esta guarda).
         await this.forumsLoaded(courseId);
         const forum = this.deps.registry.getForum(forumId);
         if (!forum || forum.course_id !== courseId) {
@@ -650,27 +696,83 @@ export class CampusService {
         const items: AnnouncementOut[] = [];
         const warnings: string[] = [];
         let pagesRead = 0;
-        let hasMore = false;
+        let hasMore: boolean | null = false;
         let nextCursor: string | null = null;
+        let retryCursor: string | null = null;
+        let cursorKind: "pagination" | "retry_after_failure" | null = null;
         let truncation: string | null = null;
+        let lastPageEndId: number | null = cursorBoundaryId;
+        let firstResumedPage = !!input.cursor;
+        let driftDetected = false;
+        let partialFailure: { code: string; message: string; failedPage: number } | null = null;
 
         for (;;) {
             if (pagesRead >= this.p.limits.max_pages_per_request) {
                 hasMore = true;
                 truncation = `Se alcanzó el máximo de ${this.p.limits.max_pages_per_request} páginas por consulta.`;
-                nextCursor = encodeCursor<AnnouncementCursor>({ v: 1, c: courseId, f: forumId, p: page, o: 0, s: since, l: limit });
+                nextCursor = encodeCursor<AnnouncementCursor>({ v: 1, c: courseId, f: forumId, p: page, o: 0, s: since, l: limit, ...(lastPageEndId ? { b: lastPageEndId } : {}) });
+                cursorKind = "pagination";
                 break;
             }
-            const res = await this.tracked("read_forums", courseId, () =>
-                this.t.call("mod_forum_get_forum_discussions", { forumid: forumId, page, perpage: PER_PAGE }, DiscussionsSchema),
-            );
+            let res;
+            try {
+                res = await this.tracked("read_forums", courseId, () =>
+                    this.t.call("mod_forum_get_forum_discussions", { forumid: forumId, page, perpage: PER_PAGE }, DiscussionsSchema),
+                );
+            } catch (e) {
+                // Sin prefijo autorizado previo, o ante fallo global de autenticación/identidad/permisos, propagar el error sin ocultar nada.
+                if (pagesRead === 0 || !(e instanceof CampusError) || GLOBAL_ABORT_CODES.has(e.code)) throw e;
+                partialFailure = { code: e.code, message: e.message, failedPage: page };
+                // Un cursor de paginación indica páginas reales, no un error: has_more es desconocido (null) y next_cursor es null.
+                hasMore = null;
+                nextCursor = null;
+                retryCursor = encodeCursor<AnnouncementCursor>({
+                    v: 1,
+                    c: courseId,
+                    f: forumId,
+                    p: page,
+                    o: 0,
+                    s: since,
+                    l: limit,
+                    k: 1,
+                    ...(lastPageEndId ? { b: lastPageEndId } : {}),
+                });
+                cursorKind = "retry_after_failure";
+                truncation = `Falló la lectura de la página ${page + 1} (${e.code}) tras leer ${pagesRead} página(s): se conserva el prefijo autorizado y se devuelve retry_cursor al primer tramo no confirmado.`;
+                warnings.push(`Fallo parcial en la página ${page + 1} (${e.code}): ${e.message} Reintentá desde el primer tramo no confirmado con retry_cursor.`);
+                break;
+            }
             pagesRead++;
             for (const w of res.warnings ?? []) if (w.message) warnings.push(`Moodle: ${w.message.slice(0, 200)}`);
             const list = res.discussions;
+            let startOffset = offset;
+            if (firstResumedPage) {
+                firstResumedPage = false;
+                if (cursorBoundaryId !== null) {
+                    if (offset === 0) {
+                        const dupIdx = list.findIndex((d) => d.discussion === cursorBoundaryId);
+                        if (dupIdx >= 0) {
+                            driftDetected = true;
+                            startOffset = dupIdx + 1;
+                        }
+                    } else if (list[offset - 1]?.discussion !== cursorBoundaryId) {
+                        driftDetected = true;
+                        const foundIdx = list.findIndex((d) => d.discussion === cursorBoundaryId);
+                        if (foundIdx >= 0) startOffset = foundIdx + 1;
+                    }
+                    seen.add(cursorBoundaryId);
+                    for (let j = 0; j < Math.min(startOffset, list.length); j++) {
+                        seen.add(list[j]!.discussion);
+                    }
+                }
+            }
             let stoppedAt: number | null = null;
-            for (let i = offset; i < list.length; i++) {
+            for (let i = startOffset; i < list.length; i++) {
                 const d = list[i]!;
-                if (seen.has(d.discussion)) continue; // FOR-03: deduplicación entre páginas
+                if (seen.has(d.discussion)) {
+                    driftDetected = true;
+                    continue; // FOR-03: deduplicación entre páginas
+                }
                 seen.add(d.discussion);
                 this.deps.registry.putDiscussion({ discussion_id: d.discussion, forum_id: forumId, course_id: courseId });
                 if (since !== null) {
@@ -685,10 +787,13 @@ export class CampusService {
             }
             if (stoppedAt !== null) {
                 hasMore = true;
-                nextCursor = encodeCursor<AnnouncementCursor>({ v: 1, c: courseId, f: forumId, p: page, o: stoppedAt, s: since, l: limit });
+                const boundary = stoppedAt > 0 ? list[stoppedAt - 1]!.discussion : lastPageEndId;
+                nextCursor = encodeCursor<AnnouncementCursor>({ v: 1, c: courseId, f: forumId, p: page, o: stoppedAt, s: since, l: limit, ...(boundary ? { b: boundary } : {}) });
+                cursorKind = "pagination";
                 truncation = `Se alcanzó el límite de ${limit} avisos.`;
                 break;
             }
+            if (list.length > 0) lastPageEndId = list[list.length - 1]!.discussion;
             offset = 0;
             if (list.length < PER_PAGE) {
                 hasMore = false;
@@ -703,17 +808,38 @@ export class CampusService {
                 "Filtro since: se incluye una discusión si su creación, última actividad, modificación o inicio de visualización es posterior. No se corta por fecha porque Moodle ordena por última actividad y fija primero los destacados.",
             );
         }
+        if (driftDetected) {
+            warnings.push(
+                "Se detectó corrimiento de offsets entre páginas del foro: se deduplicaron IDs repetidos, pero un desplazamiento hacia páginas anteriores puede provocar omisiones. Si necesitás cobertura exhaustiva, reiniciá la consulta desde el inicio sin cursor.",
+            );
+        }
+        if (!startedFromBeginning && hasMore === false) {
+            warnings.push(
+                resumedFromFailure
+                    ? "No quedan más páginas en este tramo tras reanudar luego de un fallo; este resultado no certifica por sí solo cobertura completa desde el inicio (borrados o desplazamientos grandes entre páginas pueden no detectarse)."
+                    : "No quedan más páginas en este tramo; como la consulta continuó con cursor, este resultado no abarca por sí solo desde el inicio (borrados o desplazamientos grandes entre páginas pueden no detectarse).",
+            );
+        }
         if (items.some((a) => a.content_truncated)) warnings.push("Algunos cuerpos están recortados; usá campus_get_discussion para el texto completo.");
+        const component: ComponentCoverage = partialFailure
+            ? { status: "partial", count: items.length, error_code: partialFailure.code, reason: `Falló la página ${partialFailure.failedPage + 1} tras ${pagesRead} página(s) leídas.` }
+            : startedFromBeginning && hasMore === false && !driftDetected
+              ? { status: items.length ? "complete" : "empty_confirmed", count: items.length }
+              : { status: "partial", count: items.length, reason: driftDetected ? "corrimiento_de_offsets" : hasMore ? "paginacion" : "tramo_reanudado" };
         return {
             data: { forum: { forum_id: forum.forum_id, course_module_id: forum.cmid, name: forum.name }, announcements: items },
             source: this.source(courseId, ["mod_forum_get_forum_discussions"], startedAt, `${this.p.site_url}/mod/forum/view.php?f=${forumId}`),
             coverage: {
-                complete: startedFromBeginning && !hasMore,
+                complete: startedFromBeginning && hasMore === false && !partialFailure && !driftDetected,
                 consistency: "best_effort",
                 pages_read: pagesRead,
                 has_more: hasMore,
                 next_cursor: nextCursor,
+                cursor_kind: cursorKind,
+                retry_cursor: retryCursor,
+                ...(driftDetected ? { inconsistent: true } : {}),
                 truncation_reason: truncation,
+                components: { announcements: component },
             },
             warnings: [...warnings, `Consulta iniciada ${startedAt.toISOString()} y terminada ${this.now().toISOString()}; el foro pudo cambiar entre páginas.`],
             content_policy: UNTRUSTED,
@@ -1351,6 +1477,7 @@ export class CampusService {
     async listEvents(input: { course_id: number; from?: string; to?: string }) {
         const courseId = input.course_id;
         await this.assertCourse(courseId);
+        await this.deps.session.verified();
         const at = this.now();
         const tz = this.p.timezone;
         const nowUnix = Math.floor(at.getTime() / 1000);
@@ -1367,13 +1494,31 @@ export class CampusService {
         // si el curso tiene grupos, se suman los de la vista mensual del calendario.
         let groupIds: number[] = [];
         let groupEvents: Awaited<ReturnType<typeof groupEventsInRange>> = [];
+        let groupStatus: ComponentCoverage = { status: "not_checked" };
         const extraWarnings: string[] = [];
+        let groupsOk = false;
+        let monthlyOk = false;
+        let groupStep: "groups" | "monthly" = "groups";
         try {
-            groupIds = (await this.t.call("core_group_get_course_groups", { courseid: courseId }, GroupsSchema)).filter((g) => g.courseid === courseId).map((g) => g.id);
-            if (groupIds.length) groupEvents = await this.tracked("read_calendar", courseId, () => groupEventsInRange((fn, params, schema) => this.t.call(fn, params, schema), courseId, from, to));
+            groupIds = (
+                await this.tracked("read_calendar", courseId, () => this.t.call("core_group_get_course_groups", { courseid: courseId }, GroupsSchema))
+            )
+                .filter((g) => g.courseid === courseId)
+                .map((g) => g.id);
+            groupsOk = true;
+            if (groupIds.length) {
+                groupStep = "monthly";
+                groupEvents = await this.tracked("read_calendar", courseId, () => groupEventsInRange((fn, params, schema) => this.t.call(fn, params, schema), courseId, from, to));
+                monthlyOk = true;
+                groupStatus = { status: groupEvents.length ? "complete" : "empty_confirmed", count: groupEvents.length };
+            } else {
+                groupStatus = { status: "empty_confirmed", count: 0, reason: "sin_grupos_en_el_curso" };
+            }
         } catch (e) {
-            if (!(e instanceof CampusError)) throw e;
-            extraWarnings.push("No se pudieron leer los eventos de grupo (vista mensual del calendario).");
+            if (!(e instanceof CampusError) || GLOBAL_ABORT_CODES.has(e.code)) throw e;
+            groupStatus = { status: "failed", count: null, error_code: e.code, reason: e.message };
+            const stepLabel = groupStep === "groups" ? "lista de grupos del curso" : "vista mensual del calendario";
+            extraWarnings.push(`No se pudieron leer los eventos de grupo (${stepLabel}, ${e.code}): faltan eventos grupales en este resultado.`);
         }
         const res = await this.tracked("read_calendar", courseId, () =>
             this.t.call(
@@ -1383,6 +1528,7 @@ export class CampusService {
             ),
         );
         const fromMonth = groupEvents.map((e) => ({ id: e.id, name: e.name, description: e.description, format: e.descriptionformat, eventtype: e.eventtype, modulename: e.modulename, instance: e.instance, groupid: e.groupid, timestart: e.timestart, timeduration: e.timeduration, visible: e.visible, courseid: e.course?.id ?? courseId }));
+        const courseCount = res.events.filter((e) => e.courseid === courseId).length;
         const events = [...res.events, ...fromMonth]
             .filter((e) => e.courseid === courseId)
             .filter((e, i, all) => all.findIndex((y) => y.id === e.id) === i)
@@ -1403,10 +1549,22 @@ export class CampusService {
                     description_truncated: d.truncated,
                 };
             });
+        const groupFailed = groupStatus.status === "failed";
+        const wsfunctions = ["core_calendar_get_calendar_events"];
+        if (groupsOk) wsfunctions.push("core_group_get_course_groups");
+        if (monthlyOk) wsfunctions.push("core_calendar_get_calendar_monthly_view");
         return {
             data: { course_id: courseId, range: { from: sourceDate(from, tz), to: sourceDate(to, tz) }, events },
-            source: this.source(courseId, ["core_calendar_get_calendar_events"], at, `${this.p.site_url}/calendar/view.php?view=upcoming&course=${courseId}`),
-            coverage: this.fullCoverage(),
+            source: this.source(courseId, wsfunctions, at, `${this.p.site_url}/calendar/view.php?view=upcoming&course=${courseId}`),
+            coverage: {
+                ...this.fullCoverage(),
+                complete: !groupFailed,
+                truncation_reason: groupFailed ? `No se pudieron leer los eventos de grupo (${groupStatus.error_code ?? "error"}).` : null,
+                components: {
+                    course_events: { status: courseCount ? "complete" : "empty_confirmed", count: courseCount },
+                    group_events: groupStatus,
+                },
+            },
             warnings: [
                 "Eventos del curso en el rango pedido (sin eventos personales ni del sitio). Fechas generales: prórrogas individuales pueden diferir.",
                 ...(res.warnings ?? []).map((w) => `Moodle: ${(w.message ?? "").slice(0, 200)}`),
@@ -1420,31 +1578,90 @@ export class CampusService {
 
     async listResources(courseId: number) {
         await this.assertCourse(courseId);
+        await this.deps.session.verified();
         const at = this.now();
         const tz = this.p.timezone;
         const call = <T>(fn: () => Promise<T>) => this.tracked("read_resources", courseId, fn);
-        const [pages, urls, resources] = await Promise.all([
+        const [pagesRes, urlsRes, resourcesRes] = await Promise.allSettled([
             call(() => this.t.call("mod_page_get_pages_by_courses", { courseids: [courseId] }, PagesSchema)),
             call(() => this.t.call("mod_url_get_urls_by_courses", { courseids: [courseId] }, UrlsSchema)),
             call(() => this.t.call("mod_resource_get_resources_by_courses", { courseids: [courseId] }, ResourcesSchema)),
         ]);
-        const pageOut = pages.pages
-            .filter((p) => p.course === courseId)
-            .map((p) => {
-                const ex = sliceText(sourceToText(p.content, p.contentformat), 0, 600);
-                return { page_id: p.id, course_module_id: p.coursemodule, name: p.name ?? null, excerpt_markdown: ex.text, excerpt_truncated: ex.truncated, modified: sourceDate(p.timemodified, tz), source_url: `${this.p.site_url}/mod/page/view.php?id=${p.coursemodule}` };
-            });
-        const urlOut = urls.urls
-            .filter((u) => u.course === courseId)
-            .map((u) => ({ url_id: u.id, course_module_id: u.coursemodule, name: u.name ?? null, url: u.externalurl ? stripSecretParams(u.externalurl) : null, modified: sourceDate(u.timemodified, tz) }));
-        const fileOut = resources.resources
-            .filter((r) => r.course === courseId)
-            .map((r) => ({ resource_id: r.id, course_module_id: r.coursemodule, name: r.name ?? null, files: this.attachments({ kind: "r", ids: [courseId, r.id] }, r.contentfiles), modified: sourceDate(r.timemodified, tz) }));
+
+        // Si alguna subconsulta falló por autenticación, identidad o política global, cerrar acceso sin exponer nada.
+        const rejectedErrors: unknown[] = [];
+        for (const r of [pagesRes, urlsRes, resourcesRes]) {
+            if (r.status === "rejected") {
+                if (!(r.reason instanceof CampusError) || GLOBAL_ABORT_CODES.has(r.reason.code)) throw r.reason;
+                rejectedErrors.push(r.reason);
+            }
+        }
+        // Si fallaron las tres fuentes, devolver el error tipado sin contenido vacío engañoso.
+        if (rejectedErrors.length === 3) throw rejectedErrors[0];
+
+        const warnings = ["Páginas con extracto de 600 caracteres: campus_get_page devuelve el texto completo. Los enlaces externos no se visitan."];
+        const failedNames: string[] = [];
+
+        let pageOut: Array<{ page_id: number; course_module_id: number; name: string | null; excerpt_markdown: string; excerpt_truncated: boolean; modified: SourceDate | null; source_url: string }> = [];
+        let pagesCov: ComponentCoverage;
+        if (pagesRes.status === "fulfilled") {
+            pageOut = pagesRes.value.pages
+                .filter((p) => p.course === courseId)
+                .map((p) => {
+                    const ex = sliceText(sourceToText(p.content, p.contentformat), 0, 600);
+                    return { page_id: p.id, course_module_id: p.coursemodule, name: p.name ?? null, excerpt_markdown: ex.text, excerpt_truncated: ex.truncated, modified: sourceDate(p.timemodified, tz), source_url: `${this.p.site_url}/mod/page/view.php?id=${p.coursemodule}` };
+                });
+            pagesCov = { status: pageOut.length ? "complete" : "empty_confirmed", count: pageOut.length };
+        } else {
+            const err = pagesRes.reason as CampusError;
+            failedNames.push("páginas");
+            pagesCov = { status: "failed", count: null, error_code: err.code, reason: err.message };
+            warnings.push(`No se pudieron leer las páginas (${err.code}): la lista vacía en pages NO significa que no haya páginas en el curso.`);
+        }
+
+        let urlOut: Array<{ url_id: number; course_module_id: number; name: string | null; url: string | null; modified: SourceDate | null }> = [];
+        let urlsCov: ComponentCoverage;
+        if (urlsRes.status === "fulfilled") {
+            urlOut = urlsRes.value.urls
+                .filter((u) => u.course === courseId)
+                .map((u) => ({ url_id: u.id, course_module_id: u.coursemodule, name: u.name ?? null, url: u.externalurl ? stripSecretParams(u.externalurl) : null, modified: sourceDate(u.timemodified, tz) }));
+            urlsCov = { status: urlOut.length ? "complete" : "empty_confirmed", count: urlOut.length };
+        } else {
+            const err = urlsRes.reason as CampusError;
+            failedNames.push("enlaces");
+            urlsCov = { status: "failed", count: null, error_code: err.code, reason: err.message };
+            warnings.push(`No se pudieron leer los enlaces (${err.code}): la lista vacía en urls NO significa que no haya enlaces en el curso.`);
+        }
+
+        let fileOut: Array<{ resource_id: number; course_module_id: number; name: string | null; files: FileRefOut[]; modified: SourceDate | null }> = [];
+        let filesCov: ComponentCoverage;
+        if (resourcesRes.status === "fulfilled") {
+            fileOut = resourcesRes.value.resources
+                .filter((r) => r.course === courseId)
+                .map((r) => ({ resource_id: r.id, course_module_id: r.coursemodule, name: r.name ?? null, files: this.attachments({ kind: "r", ids: [courseId, r.id] }, r.contentfiles), modified: sourceDate(r.timemodified, tz) }));
+            filesCov = { status: fileOut.length ? "complete" : "empty_confirmed", count: fileOut.length };
+        } else {
+            const err = resourcesRes.reason as CampusError;
+            failedNames.push("archivos");
+            filesCov = { status: "failed", count: null, error_code: err.code, reason: err.message };
+            warnings.push(`No se pudieron leer los archivos (${err.code}): la lista vacía en files NO significa que no haya archivos en el curso.`);
+        }
+
+        const partial = failedNames.length > 0;
+        const wsfunctions: string[] = [];
+        if (pagesRes.status === "fulfilled") wsfunctions.push("mod_page_get_pages_by_courses");
+        if (urlsRes.status === "fulfilled") wsfunctions.push("mod_url_get_urls_by_courses");
+        if (resourcesRes.status === "fulfilled") wsfunctions.push("mod_resource_get_resources_by_courses");
         return {
             data: { course_id: courseId, pages: pageOut, urls: urlOut, files: fileOut },
-            source: this.source(courseId, ["mod_page_get_pages_by_courses", "mod_url_get_urls_by_courses", "mod_resource_get_resources_by_courses"], at),
-            coverage: this.fullCoverage(),
-            warnings: ["Páginas con extracto de 600 caracteres: campus_get_page devuelve el texto completo. Los enlaces externos no se visitan."],
+            source: this.source(courseId, wsfunctions, at),
+            coverage: {
+                ...this.fullCoverage(),
+                complete: !partial,
+                truncation_reason: partial ? `Fallaron ${failedNames.join(", ")}: se devuelven sólo los componentes comprobados.` : null,
+                components: { pages: pagesCov, urls: urlsCov, files: filesCov },
+            },
+            warnings,
             content_policy: UNTRUSTED,
         } satisfies SourceResult<unknown>;
     }
@@ -3171,13 +3388,46 @@ export class CampusService {
                     source_url: m?.url ? stripSecretParams(m.url) : null,
                 };
             });
+        const rawWarnings = upd.warnings ?? [];
+        const hasMoodleWarnings = rawWarnings.length > 0;
+        const omitted = rawWarnings.map((w) => {
+            const msg = (w.message ?? "").trim();
+            return {
+                what: `${w.item?.trim() || "módulo"}${w.itemid ? `#${w.itemid}` : ""}`,
+                count: null,
+                reason: w.warningcode
+                    ? msg
+                        ? `${w.warningcode}: ${msg.slice(0, 120)}`
+                        : w.warningcode
+                    : (msg || "no soportado").slice(0, 120),
+            };
+        });
+        const displayWarnings = rawWarnings
+            .map((w) => `Moodle: ${((w.message ?? "").trim() || w.warningcode || "advertencia sin detalle").slice(0, 160)}`)
+            .slice(0, 5);
+        if (rawWarnings.length > 5) {
+            displayWarnings.push(`Moodle informó ${rawWarnings.length} advertencias en total (ver coverage.detail.omitted para la lista completa sin recorte).`);
+        }
         return {
             data: { course_id: courseId, since: sourceDate(since, this.p.timezone), changes },
             source: this.source(courseId, ["core_course_get_updates_since", "core_course_get_contents"], at),
-            coverage: this.fullCoverage(),
+            coverage: {
+                ...this.fullCoverage(),
+                complete: !hasMoodleWarnings,
+                truncation_reason: hasMoodleWarnings ? `Moodle informó ${rawWarnings.length} advertencia(s) de módulos no soportados o restringidos en la consulta de actualizaciones.` : null,
+                components: hasMoodleWarnings
+                    ? {
+                          course_updates: { status: "partial", count: changes.length, reason: `${rawWarnings.length} advertencia(s) de Moodle` },
+                          unsupported_or_warned_modules: { status: "failed", count: rawWarnings.length, reason: "Módulos omitidos o sin soporte en core_course_get_updates_since" },
+                      }
+                    : {
+                          course_updates: { status: changes.length ? "complete" : "empty_confirmed", count: changes.length },
+                      },
+                ...(hasMoodleWarnings ? { detail: { omitted } } : {}),
+            },
             warnings: [
                 "Moodle informa qué áreas cambiaron (configuración, archivos, discusiones, entregas, notas…), no el detalle: usá la tool específica para ver el contenido.",
-                ...(upd.warnings ?? []).map((w) => `Moodle: ${(w.message ?? "").slice(0, 160)}`).slice(0, 5),
+                ...displayWarnings,
             ],
             content_policy: UNTRUSTED,
         } satisfies SourceResult<unknown>;
@@ -3378,6 +3628,7 @@ export class CampusService {
     async getCourseOverview(input: { course_id: number; modname?: string }) {
         const courseId = input.course_id;
         await this.assertCourse(courseId);
+        await this.deps.session.verified();
         const at = this.now();
         const tz = this.p.timezone;
         let modnames: string[];
@@ -3395,10 +3646,24 @@ export class CampusService {
         ];
         let partial = false;
         const types = [];
-        for (const modname of modnames) {
-            try {
-                const ov = await this.overviewOf(courseId, modname);
+        const components: Record<string, ComponentCoverage> = {};
+        let succeededCount = 0;
+        let firstFailure: CampusError | null = null;
+        // Concurrencia acotada por el semáforo de MoodleTransport; resultados ensamblados en orden determinista.
+        const settled = await Promise.allSettled(modnames.map((modname) => this.overviewOf(courseId, modname)));
+        for (const r of settled) {
+            if (r.status === "rejected" && (!(r.reason instanceof CampusError) || GLOBAL_ABORT_CODES.has(r.reason.code))) {
+                throw r.reason;
+            }
+        }
+        for (let i = 0; i < modnames.length; i++) {
+            const modname = modnames[i]!;
+            const r = settled[i]!;
+            if (r.status === "fulfilled") {
+                const ov = r.value;
+                succeededCount++;
                 if (!ov.headers.length && !ov.activities.length) {
+                    components[modname] = { status: "empty_confirmed", count: 0, reason: "sin_resumen_en_este_curso" };
                     warnings.push(`El tipo «${modname}» no tiene resumen en este curso.`);
                     continue;
                 }
@@ -3406,21 +3671,31 @@ export class CampusService {
                 const errored = n.activities.filter((a) => a.has_error).length;
                 if (errored) {
                     partial = true;
+                    components[modname] = { status: "partial", count: n.activities.length, reason: `${errored} actividad(es) con error al generar su resumen` };
                     warnings.push(`${errored} actividad(es) de «${modname}» con error al generar su resumen.`);
+                } else {
+                    components[modname] = { status: n.activities.length ? "complete" : "empty_confirmed", count: n.activities.length };
                 }
                 types.push({ modname, has_integration: ov.hasintegration ?? null, ...n });
-            } catch (e) {
-                if (!(e instanceof CampusError) || e.code === "AUTH_REQUIRED" || e.code === "NETWORK_ERROR") throw e;
+            } else {
+                const e = r.reason as CampusError;
+                firstFailure ??= e;
                 partial = true;
+                components[modname] = { status: "failed", count: null, error_code: e.code, reason: e.message };
                 warnings.push(`No se pudo leer el resumen de «${modname}» (${e.code}).`);
             }
         }
+        // Si fallaron todos los tipos solicitados (sin ninguno comprobado), devolver error tipado sin contenido vacío.
+        if (modnames.length > 0 && succeededCount === 0 && firstFailure) throw firstFailure;
         if (input.modname === undefined) {
             warnings.push(`Por defecto se omiten ${[...OVERVIEW_SKIPPED_BY_DEFAULT].join(", ")}; pedilos con modname.`);
         }
+        const wsfunctions: string[] = [];
+        if (input.modname === undefined) wsfunctions.push("core_course_get_contents");
+        if (succeededCount > 0) wsfunctions.push("core_courseformat_get_overview_information");
         return {
             data: { course_id: courseId, types },
-            source: this.source(courseId, ["core_courseformat_get_overview_information"], at, `${this.p.site_url}/course/overview.php?id=${courseId}`),
+            source: this.source(courseId, wsfunctions, at, `${this.p.site_url}/course/overview.php?id=${courseId}`),
             coverage: {
                 complete: !partial,
                 consistency: "best_effort",
@@ -3428,6 +3703,7 @@ export class CampusService {
                 has_more: false,
                 next_cursor: null,
                 truncation_reason: partial ? "Algún tipo de actividad no se pudo leer o tuvo errores." : null,
+                components,
             },
             warnings,
             content_policy: UNTRUSTED,
@@ -3668,9 +3944,17 @@ export class CampusService {
         const courseId = input.course_id;
         await this.assertCourse(courseId);
         const at = this.now();
-        const day = /^\d{4}-\d{2}-\d{2}$/;
-        if ((input.from !== undefined && !day.test(input.from)) || (input.to !== undefined && !day.test(input.to))) {
-            throw new CampusError("POLICY_DENIED", "from y to deben ser fechas AAAA-MM-DD.");
+        const parseDay = (v: string) => {
+            const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v);
+            if (!m || !isValidCivilDate(Number(m[1]), Number(m[2]), Number(m[3]))) {
+                throw new CampusError("POLICY_DENIED", "from y to deben ser fechas válidas AAAA-MM-DD.");
+            }
+            return v;
+        };
+        const fromDay = input.from !== undefined ? parseDay(input.from) : undefined;
+        const toDay = input.to !== undefined ? parseDay(input.to) : undefined;
+        if (fromDay !== undefined && toDay !== undefined && fromDay > toDay) {
+            throw new CampusError("POLICY_DENIED", "Rango inválido: from no puede ser posterior a to.");
         }
         if (!input.include_history && (input.from !== undefined || input.to !== undefined || input.max_sessions !== undefined)) {
             throw new CampusError("POLICY_DENIED", "from, to y max_sessions sólo aplican con include_history=true.");
@@ -3741,7 +4025,7 @@ export class CampusService {
                 }));
                 if (!items.length) warnings.push("La asistencia de este curso no califica: no hay resumen acumulado en el libro de calificaciones.");
             } catch (e) {
-                if (!(e instanceof CampusError) || e.code === "AUTH_REQUIRED" || e.code === "NETWORK_ERROR") throw e;
+                if (!(e instanceof CampusError) || GLOBAL_ABORT_CODES.has(e.code) || e.code === "NETWORK_ERROR") throw e;
                 partial = true;
                 warnings.push(`No se pudo leer el resumen del libro de calificaciones (${e.code}).`);
             }
@@ -3801,7 +4085,7 @@ export class CampusService {
         }[] = [];
         const upcoming: { course_id: number; name: string | null; module: string | null; type: string | null; when: SourceDate | null }[] = [];
         const failures: string[] = [];
-        const soft = (e: unknown) => !(e instanceof CampusError) || e.code === "AUTH_REQUIRED" || e.code === "NETWORK_ERROR";
+        const soft = (e: unknown) => !(e instanceof CampusError) || GLOBAL_ABORT_CODES.has(e.code) || e.code === "NETWORK_ERROR";
         let usedOverview = 0;
         const usedFallback: number[] = [];
         const studentCourses: number[] = [];
@@ -3854,6 +4138,10 @@ export class CampusService {
                                 }),
                             );
                         }
+                    }
+                    if (!ev.coverage.complete) {
+                        const reason = (ev.coverage.truncation_reason ?? "cobertura parcial").replace(/\.+$/, "");
+                        failures.push(`curso ${courseId} (eventos): ${reason}`);
                     }
                     for (const e of ev.data.events) {
                         // Sólo vencimientos y cierres de actividades; las clases (asistencia) y eventos del curso no son pendientes.
@@ -4439,7 +4727,7 @@ function decodeCursor<T extends { v: number }>(raw: string): T {
     try {
         if (raw.length > 512) throw new Error("largo");
         const c = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as T;
-        if (!c || c.v !== 1) throw new Error("versión");
+        if (!c || typeof c !== "object" || Array.isArray(c) || c.v !== 1) throw new Error("versión");
         for (const v of Object.values(c)) {
             if (v !== null && (typeof v !== "number" || !Number.isInteger(v) || v < 0)) throw new Error("campo");
         }
@@ -4447,4 +4735,44 @@ function decodeCursor<T extends { v: number }>(raw: string): T {
     } catch {
         throw new CampusError("POLICY_DENIED", "Cursor inválido. Usá el next_cursor devuelto por la consulta anterior.");
     }
+}
+
+const ANNOUNCEMENT_CURSOR_KEYS = new Set(["v", "c", "f", "p", "o", "s", "l", "k", "b"]);
+
+function parseAnnouncementCursor(raw: string): AnnouncementCursor {
+    const rawObj = decodeCursor<{ v: number } & Record<string, number | null>>(raw);
+    for (const key of Object.keys(rawObj)) {
+        if (!ANNOUNCEMENT_CURSOR_KEYS.has(key)) {
+            throw new CampusError("POLICY_DENIED", "Cursor inválido. Usá el next_cursor o retry_cursor devuelto por la consulta anterior.");
+        }
+    }
+    const { c, f, p, o, s, l, k, b } = rawObj;
+    const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1;
+    const isNonNegInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
+    if (
+        !isPosInt(c) ||
+        !isPosInt(f) ||
+        !isNonNegInt(p) ||
+        p > 10_000 ||
+        !isNonNegInt(o) ||
+        o >= PER_PAGE ||
+        !(s === null || isNonNegInt(s)) ||
+        !isPosInt(l) ||
+        l > 50 ||
+        (k !== undefined && k !== 0 && k !== 1) ||
+        (b !== undefined && !isPosInt(b))
+    ) {
+        throw new CampusError("POLICY_DENIED", "Cursor inválido. Usá el next_cursor o retry_cursor devuelto por la consulta anterior.");
+    }
+    return {
+        v: 1,
+        c,
+        f,
+        p,
+        o,
+        s,
+        l,
+        ...(k !== undefined ? { k } : {}),
+        ...(b !== undefined ? { b } : {}),
+    };
 }
