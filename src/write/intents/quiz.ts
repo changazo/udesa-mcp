@@ -21,7 +21,7 @@ import { parseLocalDateTime } from "./w2.js";
 const QuizzesSchema = z.object({
     quizzes: z.array(z.object({ id: z.number().int(), coursemodule: z.number().int(), course: z.number().int(), name: z.string().nullable().optional(), timeopen: z.number().nullable().optional(), timeclose: z.number().nullable().optional(), timelimit: z.number().nullable().optional(), attempts: z.number().nullable().optional() })).default([]),
 });
-const ContentsSchema = z.array(z.object({ section: z.number().nullable().optional(), modules: z.array(z.object({ id: z.number().int().positive(), modname: z.string(), visible: z.number().nullable().optional() })).default([]) }));
+const ContentsSchema = z.array(z.object({ section: z.number().nullable().optional(), modules: z.array(z.object({ id: z.number().int().positive(), modname: z.string(), name: z.string().nullable().optional(), visible: z.number().nullable().optional() })).default([]) }));
 
 async function quizzesOf(ctx: IntentContext, courseId: number) {
     return (await ctx.read.session.transport.call("mod_quiz_get_quizzes_by_courses", { courseids: [courseId] }, QuizzesSchema)).quizzes.filter((q) => q.course === courseId);
@@ -60,6 +60,10 @@ async function readVersions(plan: Plan, ctx: IntentContext) {
         else if (k === "cm") {
             const c = await ctx.read.session.transport.call("core_course_get_contents", { courseid: Number(a) }, ContentsSchema);
             out[key] = c.some((s) => s.modules.some((m) => m.id === Number(b))) ? 1 : null;
+        } else if (k === "cmname") {
+            const c = await ctx.read.session.transport.call("core_course_get_contents", { courseid: Number(a) }, ContentsSchema);
+            const m = c.flatMap((s) => s.modules).find((x) => x.id === Number(b));
+            out[key] = m ? (m.name ?? "") : null;
         } else out[key] = null;
     }
     return out;
@@ -102,7 +106,21 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext, known: Rec
     }
     // Alta del cuestionario.
     const quizzes = await quizzesOf(ctx, plan.course_id);
-    const q = known.cmid ? quizzes.find((y) => y.coursemodule === known.cmid) : quizzes.find((y) => y.name === x.name && !(x.prior_cmids as number[]).includes(y.coursemodule));
+    let q: (typeof quizzes)[number] | undefined;
+    if (known.cmid) {
+        q = quizzes.find((y) => y.coursemodule === known.cmid);
+    } else {
+        const candidates = quizzes.filter((y) => y.name === x.name && !(x.prior_cmids as number[]).includes(y.coursemodule));
+        if (candidates.length > 1) {
+            return {
+                outcome: "desconocido",
+                checked: ["cuestionario"],
+                differences: [],
+                note: `Coincidencia ambigua al reconstruir sin ID de Moodle: aparecieron ${candidates.length} cuestionarios «${String(x.name ?? "")}».`,
+            };
+        }
+        q = candidates[0];
+    }
     if (!q) return { outcome: "sin_efecto", checked: ["cuestionario"], differences: [{ field: "cuestionario", expected: "creado", observed: "no aparece" }] };
     const c = await ctx.read.session.transport.call("core_course_get_contents", { courseid: plan.course_id }, ContentsSchema);
     const sec = c.find((s) => s.modules.some((m) => m.id === q.coursemodule));
@@ -123,7 +141,7 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext, known: Rec
 
 async function reconcile(item: PlanItem, plan: Plan, ctx: IntentContext): Promise<Presence> {
     const v = await verify(item, plan, ctx, {});
-    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : "desconocido";
+    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : v.outcome === "desconocido" ? "ambiguo" : "desconocido";
 }
 
 const common = { readVersions, interpret, verify, reconcile };
@@ -208,9 +226,16 @@ export const createQuizIntent: WriteIntent<typeof createShape> = {
             undo_of: null,
         };
     },
-    async undo(plan, result) {
+    async undo(plan, result, ctx) {
         const cmid = result.items.find(applied)?.moodle_ids.cmid;
         if (!cmid) return { kind: "ninguno", reason: "No se conoce el cuestionario creado." };
+        const c = await ctx.read.session.transport.call("core_course_get_contents", { courseid: plan.course_id }, ContentsSchema);
+        const current = c.flatMap((s) => s.modules).find((m) => m.id === cmid);
+        if (!current) return { kind: "ninguno", reason: `No se pudo confirmar el cuestionario ${cmid} en el curso (puede haber sido borrado).` };
+        const currentName = current.name ?? "";
+        const originalName = String(plan.items[0]?.expected.name ?? "");
+        const renamed = Boolean(originalName && currentName !== originalName);
+        const displayName = currentName || "(sin nombre)";
         return {
             kind: "plan",
             draft: {
@@ -218,15 +243,15 @@ export const createQuizIntent: WriteIntent<typeof createShape> = {
                 capability: "create_quiz",
                 course_id: plan.course_id,
                 base_risk: "R2",
-                summary: `Deshacer: borrar el cuestionario (cmid ${cmid}).`,
-                payload_preview: { delete_activity: cmid },
+                summary: `Deshacer: borrar el cuestionario «${displayName}» (cmid ${cmid}).`,
+                payload_preview: { delete_activity: { cmid, name: displayName, current_name: displayName, original_name: originalName, renamed_since_action: renamed } },
                 side_effects: ["Va a la papelera (7 días) con sus intentos, si los hubiera."],
-                preconditions: { description: "El cuestionario sigue en el curso.", versions: { [`cm:${plan.course_id}:${cmid}`]: 1 } },
+                preconditions: { description: "El cuestionario sigue en el curso con el mismo nombre vigente.", versions: { [`cmname:${plan.course_id}:${cmid}`]: currentName } },
                 undo: { kind: "ninguno", how: "Sólo restaurando desde la papelera, a mano.", until: null },
-                warnings: [],
-                items: [{ item_id: "i1", description: `Borrar el cuestionario ${cmid}`, call: { kind: "ajax", fn: "core_courseformat_update_course", params: { action: "cm_delete", courseid: plan.course_id, ids: [cmid] } }, target: { course_id: plan.course_id, cmid }, expected: { deleted: true } }],
+                warnings: renamed ? [`El cuestionario cambió de nombre desde la acción original («${originalName}» → «${displayName}»): revisá antes de confirmar.`] : [],
+                items: [{ item_id: "i1", description: `Borrar el cuestionario ${cmid} «${displayName}»`, call: { kind: "ajax", fn: "core_courseformat_update_course", params: { action: "cm_delete", courseid: plan.course_id, ids: [cmid] } }, target: { course_id: plan.course_id, cmid }, expected: { deleted: true } }],
                 prior_state: {},
-                untrusted_fields: [],
+                untrusted_fields: ["payload_preview.delete_activity.current_name", "payload_preview.delete_activity.name"],
                 teacher_text: {},
                 undo_of: result.action_id,
             },

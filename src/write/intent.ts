@@ -1,5 +1,5 @@
 import type { z } from "zod";
-import type { Difference, ExecutionResult, Plan, PlanDraft, PlanItem } from "./plan.js";
+import type { Difference, ExecutionResult, FileVerificationLevel, MultiEffectInfo, Plan, PlanDraft, PlanItem } from "./plan.js";
 import type { WriteCapability, WriteProfile } from "./policy.js";
 import type { WriteTransport } from "./transport.js";
 import type { WebWriter } from "./web.js";
@@ -24,11 +24,11 @@ export interface IntentContext {
 /** Lo que dice la respuesta cruda. Una respuesta «exitosa» no es éxito: decide la relectura. */
 export type Interpretation = { ok: true; moodle_ids?: Record<string, number> } | { ok: false; reason: string };
 
-export type Presence = "presente" | "ausente" | "desconocido";
+export type Presence = "presente" | "ausente" | "desconocido" | "ambiguo";
 
 export interface ItemVerification {
-    /** coincide = lo esperado; difiere = cambió pero no como se pidió; sin_efecto = quedó como antes. */
-    outcome: "coincide" | "difiere" | "sin_efecto";
+    /** coincide = lo esperado; difiere = cambió pero no como se pidió; sin_efecto = quedó como antes; desconocido = identidad ambigua o indeterminada. */
+    outcome: "coincide" | "difiere" | "sin_efecto" | "desconocido";
     checked: string[];
     differences: Difference[];
     moodle_ids?: Record<string, number>;
@@ -36,6 +36,10 @@ export interface ItemVerification {
     undo_until?: string;
     /** Dato para el humano o el agente que surge de la relectura (p. ej. el ID de cliente LTI, ADR-117). */
     note?: string;
+    /** Metadatos (nombre/ruta/tamaño) vs verificación real de bytes (hash). */
+    file_verification_level?: FileVerificationLevel;
+    /** Operaciones con varios efectos (p. ej. evento recurrente): si se listan todos los IDs reales. */
+    multi_effect?: MultiEffectInfo;
 }
 
 export type UndoDraft = { kind: "plan"; draft: PlanDraft } | { kind: "ninguno"; reason: string };

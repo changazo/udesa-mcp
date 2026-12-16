@@ -94,7 +94,10 @@ async function readVersions(plan: Plan, ctx: IntentContext): Promise<Record<stri
             out[key] = (d ?? "").split(",").map((u) => `${u}=${f.current.get(Number(u)) ?? 0}`).join(",");
         } else if (k === "sessions") out[key] = (await sessionsOf(ctx, Number(a))).map((s) => s.session_id).sort((x, y) => x - y).join(",");
         else if (k === "cm") out[key] = (await contents(ctx, Number(a))).some((s) => s.modules.some((m) => m.id === Number(b))) ? 1 : null;
-        else out[key] = null;
+        else if (k === "cmname") {
+            const m = (await contents(ctx, Number(a))).flatMap((s) => s.modules).find((x) => x.id === Number(b));
+            out[key] = m ? (m.name ?? "") : null;
+        } else out[key] = null;
     }
     return out;
 }
@@ -134,7 +137,16 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext, known: Rec
         }
         case "course_modedit_attendance_add": {
             const mods = (await contents(ctx, plan.course_id)).flatMap((s) => (s.modules ?? []).map((m) => ({ ...m, section: s.section })));
-            const m = known.cmid ? mods.find((y) => y.id === known.cmid) : mods.filter((y) => y.modname === "attendance" && y.name === x.name && !(x.prior_cmids as number[]).includes(y.id))[0];
+            let m: (typeof mods)[number] | undefined;
+            if (known.cmid) {
+                m = mods.find((y) => y.id === known.cmid);
+            } else {
+                const candidates = mods.filter((y) => y.modname === "attendance" && y.name === x.name && !(x.prior_cmids as number[]).includes(y.id));
+                if (candidates.length > 1) {
+                    return { outcome: "desconocido", checked: ["actividad"], differences: [], note: `Coincidencia ambigua: aparecieron ${candidates.length} actividades de Asistencia «${String(x.name ?? "")}».` };
+                }
+                m = candidates[0];
+            }
             if (!m) return { outcome: "sin_efecto", checked: ["actividad"], differences: [{ field: "actividad", expected: "creada", observed: "no aparece" }] };
             const differences = [
                 ...(m.name === x.name ? [] : [{ field: "name", expected: x.name, observed: m.name ?? null }]),
@@ -154,7 +166,7 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext, known: Rec
 
 async function reconcile(item: PlanItem, plan: Plan, ctx: IntentContext): Promise<Presence> {
     const v = await verify(item, plan, ctx, {});
-    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : "desconocido";
+    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : v.outcome === "desconocido" ? "ambiguo" : "desconocido";
 }
 
 const common = { readVersions, interpret, verify, reconcile };
@@ -441,9 +453,15 @@ export const createAttendanceIntent: WriteIntent<typeof createShape> = {
             undo_of: null,
         };
     },
-    async undo(plan, result) {
+    async undo(plan, result, ctx) {
         const cmid = result.items.find(applied)?.moodle_ids.cmid;
         if (!cmid) return { kind: "ninguno", reason: "No se conoce la actividad creada." };
+        const current = (await contents(ctx, plan.course_id)).flatMap((s) => s.modules).find((m) => m.id === cmid);
+        if (!current) return { kind: "ninguno", reason: `No se pudo confirmar la asistencia ${cmid} en el curso (puede haber sido borrada).` };
+        const currentName = current.name ?? "";
+        const originalName = String(plan.items[0]?.expected.name ?? "");
+        const renamed = Boolean(originalName && currentName !== originalName);
+        const displayName = currentName || "(sin nombre)";
         return {
             kind: "plan",
             draft: {
@@ -451,23 +469,23 @@ export const createAttendanceIntent: WriteIntent<typeof createShape> = {
                 capability: "create_attendance",
                 course_id: plan.course_id,
                 base_risk: "R2",
-                summary: `Deshacer: borrar la asistencia (cmid ${cmid}).`,
-                payload_preview: { delete_activity: cmid },
+                summary: `Deshacer: borrar la asistencia «${displayName}» (cmid ${cmid}).`,
+                payload_preview: { delete_activity: { cmid, name: displayName, current_name: displayName, original_name: originalName, renamed_since_action: renamed } },
                 side_effects: ["Va a la papelera del curso (7 días), con sus sesiones y registros."],
-                preconditions: { description: "La actividad sigue en el curso.", versions: { [`cm:${plan.course_id}:${cmid}`]: 1 } },
+                preconditions: { description: "La actividad sigue en el curso con el mismo nombre vigente.", versions: { [`cmname:${plan.course_id}:${cmid}`]: currentName } },
                 undo: { kind: "ninguno", how: "Sólo restaurando desde la papelera, a mano.", until: null },
-                warnings: [],
+                warnings: renamed ? [`La actividad cambió de nombre desde la acción original («${originalName}» → «${displayName}»): revisá antes de confirmar.`] : [],
                 items: [
                     {
                         item_id: "i1",
-                        description: `Borrar la actividad ${cmid}`,
+                        description: `Borrar la actividad ${cmid} «${displayName}»`,
                         call: { kind: "ajax", fn: "core_courseformat_update_course", params: { action: "cm_delete", courseid: plan.course_id, ids: [cmid] } },
                         target: { course_id: plan.course_id, cmid },
                         expected: { deleted: true },
                     },
                 ],
                 prior_state: {},
-                untrusted_fields: [],
+                untrusted_fields: ["payload_preview.delete_activity.current_name", "payload_preview.delete_activity.name"],
                 teacher_text: {},
                 undo_of: result.action_id,
             },

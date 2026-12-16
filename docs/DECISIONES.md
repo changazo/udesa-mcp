@@ -155,6 +155,7 @@ Estado de cada decisión. El estatus completo está en la línea **Estatus** de 
 | [143](#adr-143--foros-período-de-visualización-y-enviar-sin-demora) | Foros: período de visualización y «enviar sin demora» | adoptada; validada en real |
 | [144](#adr-144--recuperación-guiada-de-la-conexión-panel-precedencia-y-cli-vercel) | Recuperación guiada de la conexión (panel, precedencia y CLI Vercel) | adoptada; validada en real |
 | [145](#adr-145--validación-temporal-civil-diagnóstico-correlacionado-y-lecturas-parciales-honestas) | Validación temporal civil, diagnóstico correlacionado y lecturas parciales honestas | adoptada; validada en real |
+| [146](#adr-146--comprobante-mínimo-por-ítem-exclusión-por-destino-e-identidad-de-material-en-escrituras) | Comprobante mínimo por ítem, exclusión por destino e identidad de material en escrituras | adoptada; validada en real |
 
 ## ADR-001 · Ubicación y alcance del runtime
 
@@ -2969,3 +2970,28 @@ Además, `fake-forum` simula `/mod/forum/post.php`.
    - `campus_list_announcements`: ante un fallo en página > 0 tras leer un prefijo autorizado, conserva el prefijo con `coverage.complete: false`, `has_more: null`, `next_cursor: null`, `cursor_kind: "retry_after_failure"` y `retry_cursor` estrictamente validado y vinculado al contexto original, realineando ante corrimientos y borrados en cortes `offset > 0`.
 
 **Tests:** `tests/unit/temporal-validation.test.ts`, `tests/integration/diagnostic-isolation.test.ts`, `tests/integration/partial-reads.test.ts`, más toda la suite existente.
+
+## ADR-146 · Comprobante mínimo por ítem, exclusión por destino e identidad de material en escrituras
+
+**Fecha:** 2026-12-16 · **Estatus:** adoptada; validada en real · **Origen:** brecha entre persistir `en_ejecucion` antes de despachar y persistir el resultado por ítem recién al cierre; relectura omitida cuando Moodle rechaza un ítem y falla la lectura; conflictos entre dos planes distintos sobre el mismo destino; reconstrucción ambigua de carpetas y verificación de bytes vs metadatos en archivos publicados; eventos recurrentes y nombres vigentes en planes de deshacer.
+
+**Decisión:**
+1. **Piloto de comprobante mínimo paso a paso (`PILOT_RECEIPT_INTENTS` en `src/write/engine.ts`, `src/write/plan.ts`, `src/write/store.ts`):**
+   - Alcance explícito del piloto (multiítem, relectura inequívoca, sin notificaciones y reversible): `marcador_sintetico` (sintético), `visibility`, `extension` y `submission_lock`.
+   - Quedan explícitamente **excluidos** del piloto envíos/avisos (`announcement`, `forum_reply`, `send_message`, `post_edit`, `forum_display_period`), acciones irreversibles (`delete_content`, `delete_group`, `*_delete`, `assign_submission_reset`), altas con identidad ambigua al cortarse (`create_content`, `create_assignment`, `calendar_event`, `attendance_session`…) y calificaciones/asistencia.
+   - El comprobante (`state.receipt`) vive dentro del mismo registro de plan y almacén (`FileWriteStore` y `KvWriteStore`), sin cuerpos de texto, mensajes crudos de Moodle, adjuntos ni datos de estudiantes y sin nuevos permisos.
+   - `WriteStore.updatePlanState` aplica control de concurrencia atómico (candado de archivo sin `:` en NTFS en local / script Lua `CAS_EX_SCRIPT` en KV) y `WriteEngine.setState` aplica una máquina de estados monótona (estados terminales inmutables, `rechazado` sólo desde `pendiente`, `receipt.seq` estrictamente creciente, fallo cerrado si `changed === false` en transiciones obligatorias).
+   - Antes de emitir cada mutación del piloto se registra `send_diagnosis: "intento_iniciado"` (si el almacén falla antes, no se emite ninguna mutación); inmediatamente después de verificar cada ítem se persiste `send_diagnosis`, `effect_evidence` y `reconciliation_status`.
+   - `campus_get_plan({ plan_id, reconcile: true })` realiza una reconciliación estrictamente de **sólo lectura** (verificando identidad en vivo, rol escritor y permiso antes de consultar Moodle, fallando cerrado ante `AUTH_REQUIRED`/`IDENTITY_MISMATCH`/`POLICY_DENIED`/`RESOURCE_OUT_OF_SCOPE`, sin liberar `claim` ni volver a habilitar el plan previo y manteniendo `resultado_incierto` cuando un envío no tuvo cierre confirmado).
+   - Ante un rechazo de Moodle cuya relectura posterior falla, el motor nunca afirma ausencia de efecto: registra `send_diagnosis: "rechazado_por_moodle"`, `effect_evidence: "relectura_no_disponible"`, `reconciliation_status: "resultado_incierto"` y `outcome: "desconocido"`, preservando el conteo en el freno ante fallos.
+2. **Exclusión compartida por destino (`acquireTargetLock` / `renewTargetLock` / `releaseTargetLock`):**
+   - Cubre `readVersions` + envío + verificación de planes piloto sobre un mismo destino (renovando TTL en lotes largos, incluyendo solapamiento sección ↔ módulos en `visibility`, y liberando siempre candados previos y `claim` ante error), devolviendo `PLAN_STALE` con `reason: "target_lock_conflict"`. El plan aclara explícitamente que no cubre ediciones externas fuera del MCP.
+3. **Identidad de material y limpieza de borradores (`src/write/intents/content.ts`, `src/write/intents/activity-files.ts`, `src/moodle/transport.ts`, `src/write/transport.ts`):**
+   - Nombres repetidos (sin distinguir mayúsculas/minúsculas) en carpetas siguen rechazándose antes de subir; la verificación diferencia explícitamente `byte_hash_verified` (SHA-256 por lectura autorizada con allowlist cerrada `/<contextid>/<mod_resource|mod_folder>/content/...` y revalidación de cada salto de redirección en `transport.download`) de `metadata` (nombre/ruta/tamaño únicamente), y en reemplazos de igual nombre y tamaño en `activity_files` sin verificación de bytes nunca afirma `aplicado_verificado` (`desconocido`).
+   - En reconstrucciones sin ID (`folder`, `label`, `activities`, `duplicate`, `quiz`, `attendance`, `groups`, `groupings`, `w2`), si hay más de un candidato coincidente el resultado queda en `desconocido` (`identidad_ambigua` / `resultado_incierto`), sin elegir el primero.
+   - La limpieza de borradores ante fallos definitivos limpia sólo los archivos nuevos del `draftitemid` del intento, agrupando por `itemid` en subidas múltiples y sin tocar archivos preexistentes ni material publicado.
+4. **Múltiples efectos y deshacer con nombre vigente (`src/write/intents/w2.ts`, `content.ts`, `activities.ts`, `duplicate.ts`, `quiz.ts`, `attendance.ts`, `groups.ts`, `groupings.ts`, `layout.ts`, `synthetic.ts`):**
+   - `calendar_event` informa `verification.multi_effect` (`expected_count`, `observed_count`, `ids_complete`, `confirmed_ids`) y al deshacer resuelve estrictamente por IDs confirmados (sin fallback por nombre), listando renombres por ocurrencia.
+   - Al planificar `campus_undo_action` sobre borrados de actividades, grupos, agrupamientos, eventos recurrentes y planes piloto, se relee el nombre vigente en Moodle, se advierte si cambió desde la acción original, se rechaza si ya no puede confirmarse y se fija el nombre vigente en `preconditions.versions` (exigiendo previsualización nueva con `PLAN_STALE` si vuelve a cambiar antes de ejecutar).
+
+**Tests:** `tests/integration/write-reliability.test.ts` (26 pruebas sobre `FileWriteStore`, `KvWriteStore`, MCP extremo a extremo, `WriteUncertainError`, freno, seguridad de URLs, `activity_files`, múltiples efectos y deshacer vigente), más toda la suite existente.

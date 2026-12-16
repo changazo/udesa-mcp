@@ -43,7 +43,7 @@ async function buildPlan(input: Input, ctx: IntentContext, undoOf: string | null
     const seen = new Set<number>();
     const items: PlanItem[] = [];
     const preview: { marker_id: number; name: string; from: string; to: string }[] = [];
-    const versions: Record<string, number> = {};
+    const versions: Record<string, string | number> = {};
     const prior: Record<string, string> = {};
     for (const [i, c] of input.changes.entries()) {
         if (seen.has(c.marker_id)) throw new CampusError("POLICY_DENIED", `El marcador ${c.marker_id} aparece dos veces en el pedido.`);
@@ -52,6 +52,7 @@ async function buildPlan(input: Input, ctx: IntentContext, undoOf: string | null
         if (!m) throw new CampusError("RESOURCE_OUT_OF_SCOPE", `El marcador ${c.marker_id} no pertenece al curso ${input.course_id}.`);
         if (/[\u0000-\u0009\u000b-\u001f\u007f]/.test(c.value)) throw new CampusError("POLICY_DENIED", "El valor tiene caracteres de control.");
         versions[`marker:${m.id}`] = m.timemodified;
+        if (undoOf) versions[`markername:${m.id}`] = m.name;
         prior[String(m.id)] = m.value;
         preview.push({ marker_id: m.id, name: m.name, from: m.value, to: c.value });
         items.push({
@@ -63,15 +64,16 @@ async function buildPlan(input: Input, ctx: IntentContext, undoOf: string | null
         });
     }
     const visible = input.visible_to_students ?? true;
+    const undoNames = undoOf ? preview.map((p) => `«${p.name}»`).slice(0, 5).join(", ") : "";
     return {
         intent: "marcador_sintetico",
         capability: "synthetic_test",
         course_id: input.course_id,
         base_risk: visible ? "R2" : "R1",
-        summary: `${undoOf ? "Deshacer: " : ""}cambiar ${items.length} marcador(es) del curso sintético ${input.course_id}${visible ? ", visible para estudiantes (ficticio)" : ""}.`,
+        summary: `${undoOf ? "Deshacer: " : ""}cambiar ${items.length} marcador(es)${undoNames ? ` (${undoNames}${preview.length > 5 ? ` y ${preview.length - 5} más` : ""})` : ""} del curso sintético ${input.course_id}${visible ? ", visible para estudiantes (ficticio)" : ""}.`,
         payload_preview: { changes: preview, visible_to_students: visible },
         side_effects: visible ? ["Visible para los estudiantes del curso sintético. Sin notificaciones."] : ["Sin efectos visibles ni notificaciones."],
-        preconditions: { description: "timemodified de cada marcador (si cambió, PLAN_STALE).", versions },
+        preconditions: { description: undoOf ? "timemodified y nombre vigente de cada marcador (si cambió, PLAN_STALE)." : "timemodified de cada marcador (si cambió, PLAN_STALE).", versions },
         undo: { kind: "exacto", how: "Restaurar los valores anteriores guardados en el plan.", until: null },
         warnings: ["Intención de prueba: sólo existe en el Moodle sintético (.test)."],
         items,
@@ -95,10 +97,12 @@ export const syntheticMarkerIntent: WriteIntent<typeof inputShape> = {
 
     async readVersions(plan, ctx) {
         const markers = await readMarkers(plan.course_id, ctx);
-        const out: Record<string, number | null> = {};
+        const out: Record<string, string | number | null> = {};
         for (const key of Object.keys(plan.preconditions.versions)) {
-            const id = Number(key.split(":")[1]);
-            out[key] = markers.get(id)?.timemodified ?? null;
+            const [kind, rawId] = key.split(":");
+            const id = Number(rawId);
+            if (kind === "markername") out[key] = markers.get(id)?.name ?? null;
+            else out[key] = markers.get(id)?.timemodified ?? null;
         }
         return out;
     },
@@ -147,6 +151,17 @@ export const syntheticMarkerIntent: WriteIntent<typeof inputShape> = {
             return { marker_id: id, value: prior[String(id)]! };
         });
         const visible = (plan.payload_preview as { visible_to_students?: boolean }).visible_to_students;
-        return { kind: "plan", draft: await buildPlan({ course_id: plan.course_id, changes, visible_to_students: visible }, ctx, result.action_id) };
+        const origNames = new Map<number, string>();
+        for (const ch of ((plan.payload_preview as { changes?: { marker_id?: number; name?: string }[] }).changes ?? [])) {
+            if (typeof ch.marker_id === "number" && typeof ch.name === "string") origNames.set(ch.marker_id, ch.name);
+        }
+        const built = await buildPlan({ course_id: plan.course_id, changes, visible_to_students: visible }, ctx, result.action_id);
+        for (const ch of ((built.payload_preview as { changes?: { marker_id?: number; name?: string }[] }).changes ?? [])) {
+            const prev = typeof ch.marker_id === "number" ? origNames.get(ch.marker_id) : undefined;
+            if (prev && typeof ch.name === "string" && ch.name !== prev) {
+                built.warnings.push(`El marcador ${ch.marker_id} cambió de nombre desde la acción original («${prev}» → «${ch.name}»): revisá antes de confirmar.`);
+            }
+        }
+        return { kind: "plan", draft: built };
     },
 };

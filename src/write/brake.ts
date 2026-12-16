@@ -39,6 +39,8 @@ export interface FailureInfo {
     stage: string | null;
     code: string | null;
     http_status: number | null;
+    /** true cuando Moodle rechazó pero la relectura falló (sigue contando como fallo para el freno). */
+    rejected_without_reread?: boolean;
 }
 
 export interface BrakeView {
@@ -114,8 +116,11 @@ export type BrakeTransition = "brake_engaged" | "brake_recovered" | "brake_reeng
  */
 export function recordResult(s: WriteSwitchState, now: Date, cfg: BrakeConfig, status: ExecutionStatus, failure: FailureInfo | null, probeId: string | null): { state: WriteSwitchState; transition: BrakeTransition } {
     const at = now.toISOString();
-    // Incierto por una falla sistémica (red, servicio caído): también suma, si no un Campus caído nunca frenaría.
-    const failed = status === "sin_efecto" || status === "rechazado_por_moodle" || (status === "aplicado_desconocido" && failure?.scope === "systemic");
+    // Incierto por falla sistémica (red, servicio caído) o rechazo sin relectura: también suma en el freno.
+    const failed =
+        status === "sin_efecto" ||
+        status === "rechazado_por_moodle" ||
+        (status === "aplicado_desconocido" && (failure?.scope === "systemic" || failure?.rejected_without_reread === true));
     let next: WriteSwitchState = { ...s };
     if (failure && (failed || status === "aplicado_desconocido")) next.last_failure = { at, scope: failure.scope, stage: failure.stage, code: failure.code, http_status: failure.http_status };
     if (probeId) {

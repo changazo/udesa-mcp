@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { CampusError } from "../../errors.js";
 import { GroupsSchema } from "../../moodle/schemas.js";
 import type { IntentContext, Interpretation, ItemVerification, Presence, WriteIntent } from "../intent.js";
-import type { Difference, Plan, PlanDraft, PlanItem } from "../plan.js";
+import type { Difference, FileVerificationLevel, Plan, PlanDraft, PlanItem } from "../plan.js";
 import { comparable, toHtml } from "../text.js";
 import type { FormSubmission } from "../web.js";
 import { ChatFile } from "../chat-files.js";
@@ -64,7 +65,19 @@ const ContentsSchema = z.array(
                     visible: z.number().nullable().optional(),
                     description: z.string().nullable().optional(),
                     instance: z.number().nullable().optional(),
-                    contents: z.array(z.object({ type: z.string().nullable().optional(), filename: z.string().nullable().optional(), filepath: z.string().nullable().optional(), filesize: z.number().nullable().optional() })).nullable().optional(),
+                    contents: z
+                        .array(
+                            z.object({
+                                type: z.string().nullable().optional(),
+                                filename: z.string().nullable().optional(),
+                                filepath: z.string().nullable().optional(),
+                                filesize: z.number().nullable().optional(),
+                                fileurl: z.string().nullable().optional(),
+                                sha256: z.string().nullable().optional(),
+                            }),
+                        )
+                        .nullable()
+                        .optional(),
                 }),
             )
             .default([]),
@@ -73,7 +86,24 @@ const ContentsSchema = z.array(
 const PagesSchema = z.object({ pages: z.array(z.object({ coursemodule: z.number().int(), content: z.string().nullable().optional() })).default([]) });
 const UrlsSchema = z.object({ urls: z.array(z.object({ coursemodule: z.number().int(), externalurl: z.string().nullable().optional() })).default([]) });
 const ResourcesSchema = z.object({
-    resources: z.array(z.object({ coursemodule: z.number().int(), contentfiles: z.array(z.object({ filename: z.string().nullable().optional(), filesize: z.number().nullable().optional() })).default([]) })).default([]),
+    resources: z
+        .array(
+            z.object({
+                coursemodule: z.number().int(),
+                contentfiles: z
+                    .array(
+                        z.object({
+                            filename: z.string().nullable().optional(),
+                            filepath: z.string().nullable().optional(),
+                            filesize: z.number().nullable().optional(),
+                            fileurl: z.string().nullable().optional(),
+                            sha256: z.string().nullable().optional(),
+                        }),
+                    )
+                    .default([]),
+            }),
+        )
+        .default([]),
 });
 const ChoiceOptionsSchema = z.object({ options: z.array(z.object({ id: z.number().int(), text: z.string().nullable().optional() })).default([]) });
 const WikisSchema = z.object({ wikis: z.array(z.object({ id: z.number().int(), coursemodule: z.number().int(), firstpagetitle: z.string().nullable().optional(), wikimode: z.string().nullable().optional() })).default([]) });
@@ -89,14 +119,150 @@ export const folderFiles = (m: { contents?: { type?: string | null; filename?: s
         .map((f) => `${f.filepath && f.filepath !== "/" ? f.filepath : ""}${f.filename ?? "?"}:${f.filesize ?? "?"}`)
         .sort();
 
+const SHA256_HEX = /^[0-9a-f]{64}$/i;
+const AUTH_ABORT = new Set(["AUTH_REQUIRED", "AUTH_REJECTED", "IDENTITY_MISMATCH"]);
+
+/**
+ * Allowlist cerrada para URLs de material publicado de un módulo (`mod_resource` o `mod_folder`):
+ * exige mismo origen, prefijo del sitio, sin query `?file=`, sin segmentos de traversal ni percent-encoding
+ * encubierto, y ruta exacta `/<contextid>/<component>/content/...` (bloquea `/user/draft/`, `/user/private/`, etc.).
+ */
+export function isPublishedPluginfileUrl(
+    rawUrl: string | null | undefined,
+    siteUrl: string,
+    allowedComponent: "mod_resource" | "mod_folder",
+): rawUrl is string {
+    if (!rawUrl) return false;
+    try {
+        const u = new URL(rawUrl);
+        const site = new URL(siteUrl);
+        if (u.origin !== site.origin) return false;
+        // Rechazar `?file=...` (permite evadir la validación de pathname en pluginfile.php).
+        for (const k of u.searchParams.keys()) {
+            if (k.toLowerCase() === "file") return false;
+        }
+        const sitePrefix = site.pathname.replace(/\/+$/, "");
+        if (sitePrefix && !u.pathname.startsWith(`${sitePrefix}/`)) return false;
+        const rel = sitePrefix ? u.pathname.slice(sitePrefix.length) : u.pathname;
+        const m = /^\/(?:webservice\/)?pluginfile\.php\/(.+)$/.exec(rel);
+        if (!m) return false;
+        const rawSegments = m[1]!.split("/");
+        if (rawSegments.length < 4) return false;
+        const decoded: string[] = [];
+        for (const seg of rawSegments) {
+            if (!seg) return false;
+            const dec = decodeURIComponent(seg);
+            if (!dec || dec === "." || dec === ".." || /[\\/\u0000-\u001f]/.test(dec)) return false;
+            decoded.push(dec);
+        }
+        const [contextId, component, filearea] = decoded;
+        if (!/^\d+$/.test(contextId!) || Number(contextId) <= 0) return false;
+        if (component !== allowedComponent) return false;
+        if (filearea !== "content") return false;
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Compara la identidad de bytes de los archivos publicados mediante lectura posterior autorizada
+ * (sin exponer archivos privados) o huella SHA-256 validada del servidor. Si no hay ninguna disponible,
+ * clasifica explícitamente la verificación como `metadata` (nombre/ruta/tamaño únicamente).
+ */
+export async function verifyPublishedFileHashes(
+    expectedHashes: Record<string, string> | undefined,
+    observedFiles: readonly { filename?: string | null; filepath?: string | null; fileurl?: string | null; sha256?: string | null }[],
+    ctx: IntentContext,
+    differences: Difference[],
+    checked: string[],
+    allowedComponent: "mod_resource" | "mod_folder",
+): Promise<{ level: FileVerificationLevel; note?: string; verifiedCount: number; totalCount: number }> {
+    const entries = Object.entries(expectedHashes ?? {});
+    if (!entries.length) {
+        return {
+            level: "metadata",
+            note: "Verificación de metadatos únicamente (nombre/ruta/tamaño): no se comprobó el hash de bytes del archivo publicado.",
+            verifiedCount: 0,
+            totalCount: 0,
+        };
+    }
+    const siteUrl = ctx.profile.read_profile.site_url;
+    const maxBytes = ctx.profile.read_profile.limits.max_file_bytes;
+    const urlGuard = (u: string) => isPublishedPluginfileUrl(u, siteUrl, allowedComponent);
+    let verifiedCount = 0;
+    let mismatchFound = false;
+    const unverifiedNames: string[] = [];
+    for (const [fname, wantRaw] of entries) {
+        const want = wantRaw.toLowerCase();
+        const f = observedFiles.find((o) => (!o.filepath || o.filepath === "/") && o.filename === fname);
+        if (!f) {
+            unverifiedNames.push(fname);
+            continue;
+        }
+        if (f.sha256 && SHA256_HEX.test(f.sha256)) {
+            verifiedCount++;
+            const got = f.sha256.toLowerCase();
+            if (got !== want) {
+                mismatchFound = true;
+                differences.push({ field: `file_sha256:${fname}`, expected: want, observed: got });
+            }
+            continue;
+        }
+        if (f.fileurl && urlGuard(f.fileurl)) {
+            try {
+                const dl = await ctx.read.session.transport.download(f.fileurl, maxBytes, urlGuard);
+                verifiedCount++;
+                const got = createHash("sha256").update(dl.bytes).digest("hex");
+                if (got !== want) {
+                    mismatchFound = true;
+                    differences.push({ field: `file_sha256:${fname}`, expected: want, observed: got });
+                }
+                continue;
+            } catch (e) {
+                if (e instanceof CampusError && AUTH_ABORT.has(e.code)) throw e;
+                /* sin lectura autorizada disponible o redirección fuera del área publicada: cae a verificación de metadatos para este archivo */
+            }
+        }
+        unverifiedNames.push(fname);
+    }
+    if (verifiedCount === entries.length) {
+        checked.push("sha256");
+        return { level: "byte_hash_verified", verifiedCount, totalCount: entries.length };
+    }
+    if (mismatchFound) {
+        checked.push("sha256");
+        return {
+            level: "byte_hash_verified",
+            note: `Se comprobó el hash SHA-256 de ${verifiedCount} de ${entries.length} archivo(s) con discrepancias; sin comprobación de bytes para: ${unverifiedNames.join(", ")}.`,
+            verifiedCount,
+            totalCount: entries.length,
+        };
+    }
+    return {
+        level: "metadata",
+        note:
+            verifiedCount > 0
+                ? `Verificación de metadatos únicamente para el conjunto completo: sólo se pudo comprobar el hash de bytes de ${verifiedCount} de ${entries.length} archivo(s) (faltó: ${unverifiedNames.join(", ")}).`
+                : "Verificación de metadatos únicamente (nombre/ruta/tamaño): no se pudo comprobar el hash de bytes del archivo publicado.",
+        verifiedCount,
+        totalCount: entries.length,
+    };
+}
+
 // ---------- versiones, interpretación y verificación ----------
 
-/** `cm:<curso>:<cmid>` (existe). */
+/** `cm:<curso>:<cmid>` → nombre vigente del módulo (null si ya no existe). */
 async function readVersions(plan: Plan, ctx: IntentContext): Promise<Record<string, string | number | null>> {
-    const out: Record<string, number | null> = {};
+    const out: Record<string, string | number | null> = {};
     for (const k of Object.keys(plan.preconditions.versions)) {
         const [kind, course, id] = k.split(":");
-        out[k] = kind === "cm" ? (allModules(await contents(ctx, Number(course))).some((m) => m.id === Number(id)) ? 1 : null) : null;
+        if (kind === "cm") {
+            const m = allModules(await contents(ctx, Number(course))).find((x) => x.id === Number(id));
+            out[k] = m ? (m.name ?? "") : null;
+        } else {
+            out[k] = null;
+        }
     }
     return out;
 }
@@ -115,7 +281,21 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext, known: Rec
     }
     const kind = x.kind as Kind;
     const prior = new Set(x.prior_cmids as number[]);
-    const m = known.cmid ? mods.find((y) => y.id === known.cmid) : mods.find((y) => y.modname === kind && y.name === x.name && !prior.has(y.id));
+    let m: (typeof mods)[number] | undefined;
+    if (known.cmid) {
+        m = mods.find((y) => y.id === known.cmid);
+    } else {
+        const candidates = mods.filter((y) => y.modname === kind && y.name === x.name && !prior.has(y.id));
+        if (candidates.length > 1) {
+            return {
+                outcome: "desconocido",
+                checked: ["actividad"],
+                differences: [],
+                note: `Coincidencia ambigua al reconstruir sin ID de Moodle: aparecieron ${candidates.length} actividades «${String(x.name ?? "")}» (${candidates.map((c) => `cmid ${c.id}`).join(", ")}). Revisá en el Campus sin reintentar.`,
+            };
+        }
+        m = candidates[0];
+    }
     if (!m) return { outcome: "sin_efecto", checked: ["actividad"], differences: [{ field: "actividad", expected: "creada", observed: "no aparece" }] };
     const differences: Difference[] = [];
     const check = (field: string, expected: unknown, observed: unknown) => {
@@ -125,6 +305,8 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext, known: Rec
     check("section", x.section, m.section);
     check("visible", x.visible, m.visible === 1);
     const checked = ["name", "section", "visible"];
+    let fileVerificationLevel: FileVerificationLevel | undefined;
+    let verificationNote: string | undefined;
     const t = ctx.read.session.transport;
     if (kind === "page") {
         const p = (await t.call("mod_page_get_pages_by_courses", { courseids: [plan.course_id] }, PagesSchema)).pages.find((y) => y.coursemodule === m.id);
@@ -147,12 +329,29 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext, known: Rec
         }
     } else if (kind === "resource") {
         const r = (await t.call("mod_resource_get_resources_by_courses", { courseids: [plan.course_id] }, ResourcesSchema)).resources.find((y) => y.coursemodule === m.id);
-        const f = r?.contentfiles.map((c) => `${c.filename ?? "?"}:${c.filesize ?? "?"}`).join(",") ?? "sin archivo";
+        const contentfiles = r?.contentfiles ?? [];
+        const f = contentfiles.length
+            ? contentfiles
+                  .map((c) => `${c.filepath && c.filepath !== "/" ? c.filepath : ""}${c.filename ?? "?"}:${c.filesize ?? "?"}`)
+                  .sort()
+                  .join(",")
+            : "sin archivo";
         check("file", x.file, f);
         checked.push("file");
+        if (contentfiles.length) {
+            const fv = await verifyPublishedFileHashes(x.file_hashes as Record<string, string> | undefined, contentfiles, ctx, differences, checked, "mod_resource");
+            fileVerificationLevel = fv.level;
+            verificationNote = fv.note;
+        }
     } else if (kind === "folder") {
         check("files", x.files, folderFiles(m));
         checked.push("files");
+        const folderObserved = (m.contents ?? []).filter((c) => (c.type ?? "file") === "file");
+        if (folderObserved.length) {
+            const fv = await verifyPublishedFileHashes(x.file_hashes as Record<string, string> | undefined, folderObserved, ctx, differences, checked, "mod_folder");
+            fileVerificationLevel = fv.level;
+            verificationNote = fv.note;
+        }
     } else if (kind === "choice") {
         const o = ChoiceOptionsSchema.parse(await ctx.transport.call("mod_choice_get_choice_options", { choiceid: m.instance ?? 0 }));
         check("options", x.options, o.options.map((y) => y.text ?? ""));
@@ -163,9 +362,10 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext, known: Rec
         check("wikimode", x.wiki_mode, w?.wikimode ?? null);
         checked.push("firstpagetitle", "wikimode");
     } else if (kind === "h5pactivity" && x.package !== undefined) {
-        // ADR-110: paquete generado por el servidor; se compara nombre y tamaño.
+        // ADR-110: paquete generado por el servidor; se compara nombre y tamaño (verificación de metadatos).
         check("package", x.package, await h5pPackageOf(ctx, plan.course_id, m.id));
         checked.push("package");
+        fileVerificationLevel = "metadata";
     } else if (kind === "choicegroup") {
         const f = await readModForm(ctx, m.id, "choicegroup");
         const groups = (fieldOf(f, "serializedselectedgroups") ?? "").split(";").filter(Boolean).map(Number).sort((a, b) => a - b);
@@ -178,12 +378,19 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext, known: Rec
         check("display", x.display, shown);
         checked.push("display");
     }
-    return { outcome: differences.length ? "difiere" : "coincide", checked, differences, moodle_ids: { cmid: m.id } };
+    return {
+        outcome: differences.length ? "difiere" : "coincide",
+        checked,
+        differences,
+        moodle_ids: { cmid: m.id },
+        ...(fileVerificationLevel ? { file_verification_level: fileVerificationLevel } : {}),
+        ...(verificationNote ? { note: verificationNote } : {}),
+    };
 }
 
 async function reconcile(item: PlanItem, plan: Plan, ctx: IntentContext): Promise<Presence> {
     const v = await verify(item, plan, ctx, {});
-    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : "desconocido";
+    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : v.outcome === "desconocido" ? "ambiguo" : "desconocido";
 }
 
 // ---------- crear ----------
@@ -342,14 +549,18 @@ export const createContentIntent: WriteIntent<typeof shape> = {
             const [file] = generated && kind === "h5pactivity" ? [generated] : chat ?? describeLocalFiles([input.file_path!], maxBytes, 1);
             if (kind === "h5pactivity" && !/\.h5p$/i.test(file!.filename)) throw new CampusError("WRITE_NOT_ALLOWED", "Una actividad H5P necesita un paquete .h5p.");
             uploads = { field: kind === "resource" ? "files" : "packagefile", files: [file!] };
-            if (kind === "resource") expected.file = `${file!.filename}:${file!.size}`;
+            if (kind === "resource") {
+                expected.file = `${file!.filename}:${file!.size}`;
+                expected.file_hashes = { [file!.filename]: file!.sha256 };
+            }
             preview.file = { filename: file!.filename, bytes: file!.size, sha256: file!.sha256, path: file!.path };
         } else if (kind === "folder") {
             const files = chat ?? describeLocalFiles(input.file_paths!, maxBytes, MAX_FOLDER_FILES);
-            const names = files.map((f) => f.filename);
+            const names = files.map((f) => f.filename.toLowerCase());
             if (new Set(names).size !== names.length) throw new CampusError("WRITE_NOT_ALLOWED", "Hay dos archivos con el mismo nombre.");
             uploads = { field: "files", files };
             expected.files = files.map((f) => `${f.filename}:${f.size}`).sort();
+            expected.file_hashes = Object.fromEntries(files.map((f) => [f.filename, f.sha256]));
             preview.files = files.map((f) => ({ filename: f.filename, bytes: f.size, sha256: f.sha256, path: f.path }));
         } else if (kind === "wiki") {
             const mode = input.wiki_mode ?? "collaborative";
@@ -429,11 +640,19 @@ export const createContentIntent: WriteIntent<typeof shape> = {
         };
         return draft;
     },
-    async undo(plan, result) {
+    async undo(plan, result, ctx) {
         const r = result.items.find((i) => i.outcome === "verificado" || i.outcome === "con_diferencias" || i.outcome === "desconocido");
         const cmid = r?.moodle_ids.cmid;
         if (!r || !cmid) return { kind: "ninguno", reason: "No se conoce la actividad creada." };
-        const name = String(plan.items[0]!.expected.name);
+        // Parte II §5: releer el nombre vigente del destino antes de presentar el deshacer.
+        const current = allModules(await contents(ctx, plan.course_id)).find((m) => m.id === cmid);
+        if (!current) {
+            return { kind: "ninguno", reason: `No se pudo confirmar la actividad ${cmid} en el curso (puede haber sido borrada o movida).` };
+        }
+        const currentName = current.name ?? "";
+        const originalName = String(plan.items[0]!.expected.name ?? "");
+        const renamed = Boolean(originalName && currentName !== originalName);
+        const displayName = currentName || "(sin nombre)";
         return {
             kind: "plan",
             draft: {
@@ -441,23 +660,33 @@ export const createContentIntent: WriteIntent<typeof shape> = {
                 capability: "create_content",
                 course_id: plan.course_id,
                 base_risk: "R2",
-                summary: `Deshacer: borrar «${name}» (cmid ${cmid}).`,
-                payload_preview: { delete_activity: { cmid, name } },
+                summary: `Deshacer: borrar «${displayName}» (cmid ${cmid}).`,
+                payload_preview: {
+                    delete_activity: {
+                        cmid,
+                        name: displayName,
+                        current_name: displayName,
+                        original_name: originalName,
+                        renamed_since_action: renamed,
+                    },
+                },
                 side_effects: ["Va a la papelera del curso (7 días)."],
-                preconditions: { description: "La actividad sigue en el curso.", versions: { [`cm:${plan.course_id}:${cmid}`]: 1 } },
+                preconditions: { description: "La actividad sigue en el curso con el mismo nombre vigente.", versions: { [`cm:${plan.course_id}:${cmid}`]: currentName } },
                 undo: { kind: "ninguno", how: "Sólo restaurando desde la papelera, a mano (crea otro cmid).", until: null },
-                warnings: [],
+                warnings: renamed
+                    ? [`El destino cambió de nombre desde la acción original («${originalName}» → «${displayName}»): revisá que siga siendo el elemento que querés borrar.`]
+                    : [],
                 items: [
                     {
                         item_id: "i1",
-                        description: `Borrar la actividad ${cmid}`,
+                        description: `Borrar la actividad ${cmid} «${displayName}»`,
                         call: { kind: "ajax", fn: "core_courseformat_update_course", params: { action: "cm_delete", courseid: plan.course_id, ids: [cmid] } },
                         target: { course_id: plan.course_id, cmid },
                         expected: { deleted: true },
                     },
                 ],
                 prior_state: {},
-                untrusted_fields: [],
+                untrusted_fields: ["payload_preview.delete_activity.current_name", "payload_preview.delete_activity.name"],
                 teacher_text: {},
                 undo_of: result.action_id,
             },

@@ -13,14 +13,20 @@ import {
     planHash,
     planIdOfAction,
     publicPlan,
+    type EffectEvidence,
+    type ExecutionReceipt,
     type ExecutionResult,
     type ExecutionStatus,
     type ItemOutcome,
+    type ItemReceipt,
     type ItemResult,
     type Plan,
     type PlanDraft,
+    type PlanReconciliation,
     type PlanSigner,
     type PlanState,
+    type ReconciliationStatus,
+    type SendDiagnosis,
     type StoredPlan,
 } from "./plan.js";
 import { computeRisk, grantFor, riskRank, type Risk, type WriteCapability, type WriteProfile } from "./policy.js";
@@ -56,14 +62,24 @@ const SYSTEMIC_CODES = new Set(["AUTH_REQUIRED", "SERVICE_UNAVAILABLE", "NETWORK
 function failureOf(plan: Plan, items: ItemResult[], status: ExecutionStatus): FailureInfo | null {
     if (status !== "sin_efecto" && status !== "rechazado_por_moodle" && status !== "aplicado_desconocido") return null;
     const bad = items.find((r) => r.outcome === "rechazado" || r.outcome === "sin_efecto" || r.outcome === "desconocido");
-    const code = bad?.error?.code ?? (bad?.outcome === "sin_efecto" ? "SIN_EFECTO" : null);
-    const stage = bad?.error?.stage ?? (bad?.outcome === "sin_efecto" ? "verify" : null);
+    const verifyFailedCode = (bad as { _verify_error_code?: string | null } | undefined)?._verify_error_code ?? null;
+    const verifySystemic = !!verifyFailedCode && SYSTEMIC_CODES.has(verifyFailedCode);
+    const code = verifySystemic ? verifyFailedCode : (bad?.error?.code ?? (bad?.outcome === "sin_efecto" ? "SIN_EFECTO" : null));
+    const stage = verifySystemic ? "verify" : (bad?.error?.stage ?? (bad?.outcome === "sin_efecto" ? "verify" : null));
     const http = bad?.error?.http_status ?? null;
     const systemic = !!code && SYSTEMIC_CODES.has(code) && !(stage === "upload_draft" && http !== null && http >= 400 && http < 500);
+    const rejectedWithoutReread = bad?.send_diagnosis === "rechazado_por_moodle" && bad?.effect_evidence === "relectura_no_disponible";
     const item = plan.items.find((i) => i.item_id === bad?.item_id);
     const files = (item?.uploads?.files ?? []).map((f) => f.sha256).sort();
     const key = systemic ? [code, randomUUID()] : [plan.intent, plan.course_id, JSON.stringify(item?.target ?? plan.items.map((i) => i.target)), stage, code, http, files.join(",")];
-    return { fingerprint: sha12(key.join("|")), scope: systemic ? "systemic" : "target", stage, code, http_status: http };
+    return {
+        fingerprint: sha12(key.join("|")),
+        scope: systemic ? "systemic" : "target",
+        stage,
+        code,
+        http_status: http,
+        ...(rejectedWithoutReread ? { rejected_without_reread: true } : {}),
+    };
 }
 /**
  * ADR-118: se admiten todos los riesgos, también un R4 por escalada. La responsabilidad pasa al humano:
@@ -98,7 +114,89 @@ export interface WriteEngineDeps {
     chatFiles?: ChatFileDeps;
 }
 
-type WorkingItem = Omit<ItemResult, "outcome"> & { outcome: ItemOutcome | "pendiente_verificar" };
+/**
+ * Intenciones del piloto de comprobante paso a paso y exclusión por destino (Parte II §5.2):
+ * multiítem, relectura inequívoca, sin notificaciones y reversibles.
+ * Excluye explícitamente envíos, avisos, borrados irreversibles y altas con identidad ambigua.
+ */
+export const PILOT_RECEIPT_INTENTS = new Set<string>(["marcador_sintetico", "visibility", "extension", "submission_lock"]);
+const TARGET_LOCK_TTL_SECONDS = 120;
+const TARGET_LOCK_LIMIT_WARNING =
+    "La exclusión por destino de este piloto protege únicamente contra otros planes de este MCP; no impide ediciones concurrentes realizadas directamente en Moodle fuera del MCP.";
+
+const GLOBAL_RECONCILE_ABORT_CODES = new Set([
+    "AUTH_REQUIRED",
+    "AUTH_REJECTED",
+    "IDENTITY_MISMATCH",
+    "POLICY_DENIED",
+    "RESOURCE_OUT_OF_SCOPE",
+]);
+
+function targetKeysOfItem(plan: Plan, item: PlanItem): string[] {
+    const t = item.target;
+    if (plan.intent === "marcador_sintetico" && t.marker_id !== undefined) return [`marker:${plan.course_id}:${t.marker_id}`];
+    if (plan.intent === "visibility") {
+        if (t.kind === "cm" && t.cmid !== undefined) return [`cm:${plan.course_id}:${t.cmid}`];
+        if (t.kind === "section" && t.section !== undefined) {
+            const keys = [`section:${plan.course_id}:${t.section}`];
+            // Ocultar/mostrar una sección afecta sus actividades contenidas: cubrir también esos cmids.
+            if (typeof t.section_cmids === "string" && t.section_cmids) {
+                for (const id of t.section_cmids.split(",")) {
+                    if (/^\d+$/.test(id)) keys.push(`cm:${plan.course_id}:${id}`);
+                }
+            }
+            return keys;
+        }
+    }
+    if ((plan.intent === "extension" || plan.intent === "submission_lock") && t.assignment_id !== undefined && t.user_id !== undefined) {
+        return [`assign_flag:${plan.course_id}:${t.assignment_id}:${t.user_id}`];
+    }
+    return [];
+}
+
+function targetKeysOfPlan(plan: Plan): string[] {
+    const keys = new Set<string>();
+    for (const item of plan.items) {
+        for (const k of targetKeysOfItem(plan, item)) keys.add(k);
+    }
+    return [...keys].sort();
+}
+
+type WorkingItem = Omit<ItemResult, "outcome"> & {
+    outcome: ItemOutcome | "pendiente_verificar";
+    send_diagnosis: SendDiagnosis;
+    effect_evidence: EffectEvidence;
+    reconciliation_status: ReconciliationStatus;
+    attempt_started_at: string | null;
+    _verify_error_code?: string | null;
+};
+
+function toItemReceipt(r: WorkingItem, nowIso: string): ItemReceipt {
+    // Nunca persistir mensajes crudos de Moodle en el comprobante (pueden arrastrar texto del Campus o nombres).
+    const safeNote = r.verification.note
+        ? r.verification.note.slice(0, 240)
+        : r.error?.code
+          ? `Error ${r.error.code}${r.error.stage ? ` (${r.error.stage})` : ""}`
+          : null;
+    return {
+        item_id: r.item_id,
+        send_diagnosis: r.send_diagnosis,
+        effect_evidence: r.effect_evidence,
+        reconciliation_status: r.reconciliation_status,
+        retryable_in_place: false,
+        human_review_required: r.reconciliation_status === "resultado_incierto",
+        attempt_started_at: r.attempt_started_at,
+        updated_at: nowIso,
+        moodle_ids: { ...r.moodle_ids },
+        error_code: r.error?.code ?? null,
+        note: safeNote,
+    };
+}
+
+function toFinalItem(r: WorkingItem): ItemResult {
+    const { attempt_started_at: _started, _verify_error_code: _verifyErr, ...rest } = r;
+    return { ...rest, outcome: r.outcome === "pendiente_verificar" ? "desconocido" : r.outcome };
+}
 
 const sha12 = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 12);
 
@@ -307,8 +405,10 @@ export class WriteEngine {
         const outOfBand = !sandboxClient && byRisk;
         const planId = newPlanId();
         const dialog = this.policy.confirmation.dialog && process.platform === "win32";
+        const warnings = PILOT_RECEIPT_INTENTS.has(draft.intent) && !draft.warnings.includes(TARGET_LOCK_LIMIT_WARNING) ? [...draft.warnings, TARGET_LOCK_LIMIT_WARNING] : draft.warnings;
         const plan: Plan = {
             ...draft,
+            warnings,
             plan_id: planId,
             profile_id: this.deps.profile.profile_id,
             created_at: now.toISOString(),
@@ -388,8 +488,199 @@ export class WriteEngine {
         return sp;
     }
 
-    async getPlan(planId: string) {
-        return this.view(await this.loadVerified(planId));
+    async getPlan(planId: string, opts: { reconcile?: boolean } = {}) {
+        const sp = await this.loadVerified(planId);
+        const base = this.view(sp);
+        if (!opts.reconcile) return base;
+        const reconciliation = await this.reconcilePlanReadOnly(sp);
+        return { ...base, reconciliation };
+    }
+
+    /**
+     * Reconciliación estrictamente de SÓLO LECTURA (Parte II §5.3): consulta Moodle para ítems inciertos
+     * de un plan piloto interrumpido. Nunca escribe, nunca libera `claim` ni rehabilita el plan previo.
+     */
+    private async reconcilePlanReadOnly(sp: StoredPlan): Promise<PlanReconciliation> {
+        const checkedAt = this.now().toISOString();
+        const plan = sp.plan;
+        const isPilot = PILOT_RECEIPT_INTENTS.has(plan.intent);
+        const receipt = sp.state.receipt;
+
+        // Planes que nunca se despacharon: responder sin contradecir su estado ni consultar Moodle.
+        if (sp.state.status === "pendiente") {
+            const expired = this.now().getTime() > Date.parse(plan.expires_at);
+            const claimed = await this.deps.store.isClaimed(plan.plan_id);
+            return {
+                checked_at: checkedAt,
+                plan_executable: !expired && !claimed,
+                note: claimed
+                    ? "El plan figura reclamado por otra ejecución: no se puede ejecutar dos veces. Consultá en Moodle antes de armar uno nuevo."
+                    : expired
+                      ? "El plan venció sin ejecutarse: armá un plan nuevo si seguís queriendo aplicar el cambio."
+                      : "El plan sigue pendiente y no se ejecutó todavía.",
+                items: [],
+            };
+        }
+        if (sp.state.status === "obsoleto" || sp.state.status === "rechazado") {
+            return {
+                checked_at: checkedAt,
+                plan_executable: false,
+                note:
+                    sp.state.status === "obsoleto"
+                        ? "El plan quedó obsoleto antes de emitir escrituras (cambió el estado en Moodle). Armá un plan nuevo si corresponde."
+                        : "El plan fue rechazado antes de emitir escrituras.",
+                items: [],
+            };
+        }
+
+        if (!receipt) {
+            const fromResult: ItemReceipt[] = (sp.state.result?.items ?? []).map((r) => {
+                const sendDiag: SendDiagnosis =
+                    r.send_diagnosis ??
+                    (r.outcome === "no_ejecutado"
+                        ? "no_enviado"
+                        : r.outcome === "rechazado"
+                          ? "rechazado_por_moodle"
+                          : r.outcome === "desconocido"
+                            ? "enviado_sin_respuesta"
+                            : "enviado_aceptado");
+                const effEv: EffectEvidence =
+                    r.effect_evidence ??
+                    (r.outcome === "verificado"
+                        ? "verificado_por_relectura"
+                        : r.outcome === "no_ejecutado"
+                          ? "no_enviado_antes_de_despacho"
+                          : r.outcome === "sin_efecto" || r.outcome === "rechazado"
+                            ? "sin_efecto_verificado"
+                            : "no_verificado");
+                const recStatus: ReconciliationStatus =
+                    r.reconciliation_status ??
+                    (r.outcome === "verificado"
+                        ? "verificado"
+                        : r.outcome === "no_ejecutado"
+                          ? "no_enviado_con_evidencia"
+                          : r.outcome === "sin_efecto" || r.outcome === "rechazado"
+                            ? "rechazado_sin_efecto_verificado"
+                            : "resultado_incierto");
+                return {
+                    item_id: r.item_id,
+                    send_diagnosis: sendDiag,
+                    effect_evidence: effEv,
+                    reconciliation_status: recStatus,
+                    retryable_in_place: false,
+                    human_review_required: recStatus === "resultado_incierto",
+                    attempt_started_at: sp.state.result?.executed_at ?? null,
+                    updated_at: checkedAt,
+                    moodle_ids: { ...r.moodle_ids },
+                    error_code: r.error?.code ?? null,
+                    note: r.verification.note ?? (r.error?.code ? `Error ${r.error.code}` : null),
+                };
+            });
+            return {
+                checked_at: checkedAt,
+                plan_executable: false,
+                note: sp.state.status === "ejecutado"
+                    ? "El plan ya tiene resultado final guardado. Nunca se re-ejecuta: si falta algo, armá un plan nuevo."
+                    : "Este plan no tiene comprobante paso a paso (fuera del piloto o no iniciado): revisá el estado real en el Campus antes de volver a planificar.",
+                items: fromResult,
+            };
+        }
+
+        const intent = this.deps.intents.get(plan.intent);
+        const needsLiveRead = isPilot && !!intent && receipt.items.some((r) => r.reconciliation_status === "resultado_incierto");
+        if (needsLiveRead) {
+            // Verificar identidad en vivo, alcance vigente del curso, rol escritor y grant ANTES de consultar Moodle.
+            await this.deps.read.session.verify();
+            await this.deps.read.scope.assertWriter(plan.course_id);
+            this.assertGrant(plan.course_id, plan.capability);
+        }
+
+        const reconciledItems: ItemReceipt[] = [];
+        for (const r of receipt.items) {
+            if (r.reconciliation_status !== "resultado_incierto" || !isPilot || !intent) {
+                reconciledItems.push({ ...r, retryable_in_place: false });
+                continue;
+            }
+            const item = plan.items.find((i) => i.item_id === r.item_id);
+            if (!item) {
+                reconciledItems.push({ ...r, retryable_in_place: false, human_review_required: true });
+                continue;
+            }
+            try {
+                const v = await intent.verify(item, plan, this.ctx(), r.moodle_ids);
+                if (v.outcome === "coincide") {
+                    reconciledItems.push({
+                        ...r,
+                        effect_evidence: "verificado_por_relectura",
+                        reconciliation_status: "verificado",
+                        retryable_in_place: false,
+                        human_review_required: false,
+                        updated_at: checkedAt,
+                        moodle_ids: { ...r.moodle_ids, ...(v.moodle_ids ?? {}) },
+                        note: v.note ?? "Confirmado por relectura posterior en Moodle (no duplicar).",
+                    });
+                } else if (v.outcome === "difiere") {
+                    reconciledItems.push({
+                        ...r,
+                        effect_evidence: "verificado_con_diferencias",
+                        reconciliation_status: "resultado_incierto",
+                        retryable_in_place: false,
+                        human_review_required: true,
+                        updated_at: checkedAt,
+                        moodle_ids: { ...r.moodle_ids, ...(v.moodle_ids ?? {}) },
+                        note: v.note ?? "La relectura muestra diferencias respecto de lo planificado; requiere revisión humana.",
+                    });
+                } else if (v.outcome === "sin_efecto") {
+                    // Parte II §5.2-5.3: si el plan sigue en ejecución o el envío no tuvo respuesta, no se puede certificar
+                    // que otro proceso en vuelo no termine aplicando el cambio; mantener resultado_incierto.
+                    const sendUnconfirmed =
+                        sp.state.status === "en_ejecucion" ||
+                        r.send_diagnosis === "intento_iniciado" ||
+                        r.send_diagnosis === "enviado_sin_respuesta";
+                    reconciledItems.push({
+                        ...r,
+                        effect_evidence: "sin_efecto_verificado",
+                        reconciliation_status: sendUnconfirmed ? "resultado_incierto" : "rechazado_sin_efecto_verificado",
+                        retryable_in_place: false,
+                        human_review_required: sendUnconfirmed,
+                        updated_at: checkedAt,
+                        note: sendUnconfirmed
+                            ? "La relectura no muestra cambios en este instante, pero el envío no tuvo cierre confirmado (el tiempo transcurrido no prueba que otro proceso haya terminado). Revisá antes de armar un plan nuevo."
+                            : (v.note ?? "La relectura confirmó ausencia de efecto tras rechazo de Moodle."),
+                    });
+                } else {
+                    reconciledItems.push({
+                        ...r,
+                        effect_evidence: "identidad_ambigua",
+                        reconciliation_status: "resultado_incierto",
+                        retryable_in_place: false,
+                        human_review_required: true,
+                        updated_at: checkedAt,
+                        note: v.note ?? "Coincidencia ambigua al releer; requiere revisión humana.",
+                    });
+                }
+            } catch (e) {
+                if (e instanceof CampusError && GLOBAL_RECONCILE_ABORT_CODES.has(e.code)) throw e;
+                reconciledItems.push({
+                    ...r,
+                    effect_evidence: "relectura_no_disponible",
+                    reconciliation_status: "resultado_incierto",
+                    retryable_in_place: false,
+                    human_review_required: true,
+                    updated_at: checkedAt,
+                    note: `No se pudo releer Moodle para reconciliar (${toPublicError(e).code}). Queda pendiente de revisión humana; no reintentes este plan.`,
+                });
+            }
+        }
+        const pendingHuman = reconciledItems.some((i) => i.human_review_required);
+        return {
+            checked_at: checkedAt,
+            plan_executable: false,
+            note: pendingHuman
+                ? "Quedan ítems inciertos pendientes de revisión humana. El plan original nunca se re-ejecuta; resolvé la incertidumbre antes de armar un plan nuevo."
+                : "Reconciliación por lectura completa. El plan original no se vuelve a ejecutar: para aplicar lo pendiente con evidencia de no envío, armá un plan nuevo con precondiciones frescas y nueva aprobación.",
+            items: reconciledItems,
+        };
     }
 
     /** Planes que esperan confirmación (no vencidos, no ejecutados). */
@@ -599,21 +890,203 @@ export class WriteEngine {
     private async run(sp: StoredPlan, intent: WriteIntent<any>, confirmation: { channel: string; at: string }, client: string, probeId: string | null, progress: { recorded: boolean; dispatched: boolean }): Promise<ExecutionResult> {
         const plan = sp.plan;
         const planId = plan.plan_id;
+        const isPilot = PILOT_RECEIPT_INTENTS.has(plan.intent);
         if (!(await this.deps.store.claim(planId, this.now().toISOString()))) {
             throw new CampusError("PLAN_ALREADY_EXECUTED", "Otra ejecución tomó este plan: no se vuelve a escribir.", {
                 humanAction: "Consultá campus_get_plan y verificá el estado real en el Campus antes de volver a planificar.",
                 details: { stage: "plan_claim", plan_id: planId, state: "en_ejecucion_o_interrumpido", is_new_execution: false, inspect_tool: "campus_get_plan" },
             });
         }
-        await this.setState(planId, { status: "en_ejecucion", updated_at: this.now().toISOString() });
 
-        // Precondiciones (concurrencia optimista).
+        // Exclusión compartida por destino para el piloto (Parte II §5): cubre readVersions + envío + verificación.
+        const lockOwner = `${planId}_${randomUUID()}`;
+        const acquiredLocks: string[] = [];
+        if (isPilot) {
+            const targetKeys = targetKeysOfPlan(plan);
+            try {
+                for (const key of targetKeys) {
+                    const got = await this.deps.store.acquireTargetLock(key, lockOwner, TARGET_LOCK_TTL_SECONDS);
+                    if (!got) {
+                        for (const held of [...acquiredLocks].reverse()) {
+                            await this.deps.store.releaseTargetLock(held, lockOwner).catch(() => undefined);
+                        }
+                        await this.deps.store.release(planId).catch(() => undefined);
+                        throw new CampusError(
+                            "PLAN_STALE",
+                            "Otro plan de este MCP está modificando el mismo destino en este momento: no se escribió nada. Esperá a que termine y verificá si las precondiciones siguen vigentes o armá un plan nuevo.",
+                            {
+                                humanAction: "Esperá a que termine la operación concurrente y volvé a planificar para obtener precondiciones vigentes.",
+                                details: {
+                                    stage: "target_lock",
+                                    reason: "target_lock_conflict",
+                                    conflicting_targets: [key],
+                                    plan_id: planId,
+                                    state: "pendiente",
+                                    is_new_execution: false,
+                                    inspect_tool: "campus_get_plan",
+                                },
+                            },
+                        );
+                    }
+                    acquiredLocks.push(key);
+                }
+            } catch (e) {
+                if (!(e instanceof CampusError && e.details?.reason === "target_lock_conflict")) {
+                    for (const held of [...acquiredLocks].reverse()) {
+                        await this.deps.store.releaseTargetLock(held, lockOwner).catch(() => undefined);
+                    }
+                    await this.deps.store.release(planId).catch(() => undefined);
+                }
+                throw e;
+            }
+        }
+
+        try {
+            return await this.runUnderLocks(sp, intent, confirmation, client, probeId, progress, isPilot, acquiredLocks, lockOwner);
+        } finally {
+            for (const held of [...acquiredLocks].reverse()) {
+                await this.deps.store.releaseTargetLock(held, lockOwner).catch(() => undefined);
+            }
+        }
+    }
+
+    private async verifyItem(
+        r: WorkingItem,
+        item: PlanItem,
+        plan: Plan,
+        intent: WriteIntent<any>,
+        warnings: string[],
+        undoUntil: string[],
+    ): Promise<void> {
+        if (r.outcome !== "pendiente_verificar" && r.outcome !== "rechazado") return;
+        // Rechazo local previo a hablar con Moodle: certeza fuerte de que no se emitió nada.
+        if (r.send_diagnosis === "rechazado_antes_de_enviar") {
+            r.effect_evidence = "no_enviado_antes_de_despacho";
+            r.reconciliation_status = "no_enviado_con_evidencia";
+            return;
+        }
+        try {
+            const v = await intent.verify(item, plan, this.ctx(), r.moodle_ids);
+            if (v.undo_until) undoUntil.push(v.undo_until);
+            r.verification = {
+                checked: v.checked,
+                differences: v.differences,
+                note: v.note ?? r.verification.note,
+                ...(v.file_verification_level ? { file_verification_level: v.file_verification_level } : {}),
+                ...(v.multi_effect ? { multi_effect: v.multi_effect } : {}),
+            };
+            r.moodle_ids = { ...r.moodle_ids, ...(v.moodle_ids ?? {}) };
+            if (r.outcome === "pendiente_verificar") {
+                if (v.outcome === "coincide") {
+                    r.outcome = "verificado";
+                    r.effect_evidence = "verificado_por_relectura";
+                    r.reconciliation_status = "verificado";
+                } else if (v.outcome === "difiere") {
+                    r.outcome = "con_diferencias";
+                    r.effect_evidence = "verificado_con_diferencias";
+                    r.reconciliation_status = "resultado_incierto";
+                } else if (v.outcome === "desconocido") {
+                    r.outcome = "desconocido";
+                    r.effect_evidence = "identidad_ambigua";
+                    r.reconciliation_status = "resultado_incierto";
+                } else {
+                    r.outcome = "sin_efecto";
+                    r.effect_evidence = "sin_efecto_verificado";
+                    r.reconciliation_status = "rechazado_sin_efecto_verificado";
+                }
+            } else if (v.outcome === "sin_efecto") {
+                r.effect_evidence = "sin_efecto_verificado";
+                r.reconciliation_status = "rechazado_sin_efecto_verificado";
+            } else if (v.outcome === "desconocido") {
+                r.outcome = "desconocido";
+                r.effect_evidence = "identidad_ambigua";
+                r.reconciliation_status = "resultado_incierto";
+            } else {
+                // Moodle rechazó pero algo cambió (p. ej. guardó una parte antes de fallar).
+                r.outcome = "con_diferencias";
+                r.effect_evidence = "verificado_con_diferencias";
+                r.reconciliation_status = "resultado_incierto";
+                warnings.push(`Ítem ${r.item_id}: Moodle rechazó la operación pero la relectura muestra cambios aplicados.`);
+            }
+        } catch (e) {
+            const vpe = toPublicError(e);
+            const wasRejected = r.outcome === "rechazado";
+            // Parte II §5.3: ni un envío aceptado ni un rechazo de Moodle prueban ausencia de efecto si la relectura no se pudo hacer.
+            r.outcome = "desconocido";
+            r.effect_evidence = "relectura_no_disponible";
+            r.reconciliation_status = "resultado_incierto";
+            r._verify_error_code = vpe.code;
+            if (!r.error) {
+                r.error = {
+                    code: vpe.code,
+                    message: vpe.message,
+                    moodle_errorcode: vpe.moodle_errorcode,
+                    stage: "verify",
+                    http_status: typeof vpe.details?.http_status === "number" ? vpe.details.http_status : null,
+                };
+            }
+            r.verification.note = wasRejected
+                ? `Moodle rechazó la operación, pero no se pudo releer para verificar (${vpe.code}): un rechazo sin relectura no prueba ausencia de efecto.`
+                : `No se pudo releer para verificar (${vpe.code}).`;
+        }
+    }
+
+    private async runUnderLocks(
+        sp: StoredPlan,
+        intent: WriteIntent<any>,
+        confirmation: { channel: string; at: string },
+        client: string,
+        probeId: string | null,
+        progress: { recorded: boolean; dispatched: boolean },
+        isPilot: boolean,
+        acquiredLocks: readonly string[],
+        lockOwner: string,
+    ): Promise<ExecutionResult> {
+        const plan = sp.plan;
+        const planId = plan.plan_id;
+        const startedIso = this.now().toISOString();
+
+        const items: WorkingItem[] = plan.items.map((item) => ({
+            item_id: item.item_id,
+            outcome: "no_ejecutado",
+            moodle_ids: {},
+            error: null,
+            verification: { checked: [], differences: [], note: null },
+            send_diagnosis: "no_enviado",
+            effect_evidence: "no_enviado_antes_de_despacho",
+            reconciliation_status: "no_enviado_con_evidencia",
+            attempt_started_at: null,
+        }));
+
+        let receiptSeq = 0;
+        const buildReceipt = (health: ExecutionReceipt["execution_health"], closeError: string | null = null): ExecutionReceipt => {
+            const nowIso = this.now().toISOString();
+            receiptSeq++;
+            return {
+                seq: receiptSeq,
+                pilot: isPilot,
+                execution_health: health,
+                started_at: startedIso,
+                last_heartbeat_at: nowIso,
+                close_error: closeError,
+                items: items.map((r) => toItemReceipt(r, nowIso)),
+            };
+        };
+
+        try {
+            await this.setState(planId, { status: "en_ejecucion", updated_at: startedIso }, { required: true });
+        } catch (e) {
+            await this.deps.store.release(planId).catch(() => undefined);
+            throw e;
+        }
+
+        // Precondiciones (concurrencia optimista, dentro del candado por destino en el piloto).
         let current: Record<string, string | number | null>;
         try {
             current = await intent.readVersions(plan, this.ctx());
         } catch (e) {
             // No se escribió nada: el plan vuelve a quedar disponible.
-            await this.setState(planId, { status: "pendiente", updated_at: this.now().toISOString() });
+            await this.setState(planId, { status: "pendiente", updated_at: this.now().toISOString() }).catch(() => undefined);
             await this.deps.store.release(planId);
             throw e;
         }
@@ -652,51 +1125,143 @@ export class WriteEngine {
             throw e;
         }
 
+        // En el piloto, persistir el comprobante inicial recién tras pasar precondiciones (nunca en planes obsoletos).
+        if (isPilot) {
+            try {
+                await this.setState(planId, { status: "en_ejecucion", updated_at: this.now().toISOString(), receipt: buildReceipt("en_curso") }, { required: true });
+            } catch (e) {
+                await this.setState(planId, { status: "pendiente", updated_at: this.now().toISOString() }).catch(() => undefined);
+                await this.deps.store.release(planId).catch(() => undefined);
+                throw e;
+            }
+        }
+
         // Una llamada por ítem, en serie, sin reintentos.
-        const items: WorkingItem[] = [];
+        // En el piloto, cada ítem persiste su intento ANTES de despachar y su verificación INMEDIATAMENTE después.
         const functions: string[] = [];
+        const warnings: string[] = [];
+        const undoUntil: string[] = [];
         let stop = false;
         let authError: CampusError | null = null;
         let messages = 0;
-        for (const item of plan.items) {
-            const base: WorkingItem = { item_id: item.item_id, outcome: "no_ejecutado", moodle_ids: {}, error: null, verification: { checked: [], differences: [], note: null } };
-            if (stop) {
-                items.push(base);
-                continue;
+        let dispatchedCount = 0;
+        let receiptPersistError: unknown = null;
+
+        for (let idx = 0; idx < plan.items.length; idx++) {
+            const item = plan.items[idx]!;
+            const r = items[idx]!;
+            if (stop) continue;
+
+            const attemptAt = this.now().toISOString();
+            if (isPilot) {
+                // Parte II §5.2: registrar el intento ANTES de la mutación piloto; si el almacén falla antes, NO despachar.
+                r.send_diagnosis = "intento_iniciado";
+                r.effect_evidence = "no_verificado";
+                r.reconciliation_status = "resultado_incierto";
+                r.attempt_started_at = attemptAt;
+                try {
+                    // Renovar el candado propio en lotes largos para evitar que venza entre ítems.
+                    if (idx > 0 && acquiredLocks.length) {
+                        for (const key of acquiredLocks) {
+                            await this.deps.store.renewTargetLock(key, lockOwner, TARGET_LOCK_TTL_SECONDS).catch(() => false);
+                        }
+                    }
+                    await this.setState(planId, { status: "en_ejecucion", updated_at: attemptAt, receipt: buildReceipt("en_curso") }, { required: true });
+                } catch (e) {
+                    // Restaurar el ítem que NO se llegó a despachar en memoria.
+                    r.send_diagnosis = "no_enviado";
+                    r.effect_evidence = "no_enviado_antes_de_despacho";
+                    r.reconciliation_status = "no_enviado_con_evidencia";
+                    r.attempt_started_at = null;
+                    if (dispatchedCount === 0) {
+                        await this.setState(planId, { status: "pendiente", updated_at: this.now().toISOString() }).catch(() => undefined);
+                        await this.deps.store.release(planId).catch(() => undefined);
+                        throw e;
+                    }
+                    // Ya se habían despachado ítems previos: conservar claim y detenerse sin emitir más mutaciones.
+                    receiptPersistError = e;
+                    stop = true;
+                    break;
+                }
+            } else {
+                r.attempt_started_at = attemptAt;
             }
+
             functions.push(callLabel(item));
             progress.dispatched = true;
+            dispatchedCount++;
             if (item.counts_as_message) messages++;
             try {
                 const data = await this.dispatch(item);
                 const interp = intent.interpret(item, data);
-                if (interp.ok) items.push({ ...base, outcome: "pendiente_verificar", moodle_ids: interp.moodle_ids ?? {} });
-                else {
-                    items.push({ ...base, outcome: "rechazado", error: { code: "MOODLE_REJECTED", message: interp.reason, moodle_errorcode: null } });
+                if (interp.ok) {
+                    r.outcome = "pendiente_verificar";
+                    r.send_diagnosis = "enviado_aceptado";
+                    r.effect_evidence = "no_verificado";
+                    r.reconciliation_status = "resultado_incierto";
+                    r.moodle_ids = interp.moodle_ids ?? {};
+                } else {
+                    r.outcome = "rechazado";
+                    r.send_diagnosis = "rechazado_por_moodle";
+                    r.effect_evidence = "no_verificado";
+                    r.reconciliation_status = "resultado_incierto";
+                    r.error = { code: "MOODLE_REJECTED", message: interp.reason, moodle_errorcode: null };
                     stop = true;
                 }
             } catch (e) {
                 stop = true;
                 if (e instanceof WriteUncertainError) {
+                    r.send_diagnosis = "enviado_sin_respuesta";
                     let presence: Presence = "desconocido";
+                    let reconcileReadFailed = false;
                     try {
                         presence = await intent.reconcile(item, plan, this.ctx());
                     } catch {
-                        /* sin relectura posible: queda desconocido */
+                        reconcileReadFailed = true;
                     }
                     const note = `Error de red (${e.message}). Reconciliación por lectura: ${presence}. No se reenvió.`;
-                    items.push(
-                        presence === "presente"
-                            ? { ...base, outcome: "pendiente_verificar", verification: { ...base.verification, note } }
-                            : { ...base, outcome: "desconocido", error: { code: "NETWORK_ERROR", message: e.message, moodle_errorcode: null }, verification: { ...base.verification, note } },
-                    );
-                    continue;
+                    r.verification.note = note;
+                    if (presence === "presente") {
+                        r.outcome = "pendiente_verificar";
+                        r.effect_evidence = "no_verificado";
+                        r.reconciliation_status = "resultado_incierto";
+                    } else {
+                        r.outcome = "desconocido";
+                        r.effect_evidence =
+                            presence === "ambiguo"
+                                ? "identidad_ambigua"
+                                : reconcileReadFailed
+                                  ? "relectura_no_disponible"
+                                  : "no_verificado";
+                        r.reconciliation_status = "resultado_incierto";
+                        r.error = { code: "NETWORK_ERROR", message: e.message, moodle_errorcode: null, stage: item.call.kind === "form" ? "form_submit" : item.call.kind === "ajax" ? "ajax_call" : "ws_call", http_status: null };
+                    }
+                } else {
+                    const pe = toPublicError(e);
+                    if (pe.code === "AUTH_REQUIRED" && e instanceof CampusError) authError = e;
+                    const stage = typeof pe.details?.stage === "string" ? pe.details.stage : item.call.kind === "form" ? "form_submit" : item.call.kind === "ajax" ? "ajax_call" : "ws_call";
+                    const http = typeof pe.details?.http_status === "number" ? pe.details.http_status : null;
+                    const preSend = PRE_SEND_CODES.has(pe.code);
+                    r.outcome = "rechazado";
+                    r.send_diagnosis = preSend ? "rechazado_antes_de_enviar" : "rechazado_por_moodle";
+                    r.effect_evidence = preSend ? "no_enviado_antes_de_despacho" : "no_verificado";
+                    r.reconciliation_status = preSend ? "no_enviado_con_evidencia" : "resultado_incierto";
+                    r.error = { code: pe.code, message: pe.message, moodle_errorcode: pe.moodle_errorcode, stage, http_status: http };
                 }
-                const pe = toPublicError(e);
-                if (pe.code === "AUTH_REQUIRED" && e instanceof CampusError) authError = e;
-                const stage = typeof pe.details?.stage === "string" ? pe.details.stage : item.call.kind === "form" ? "form_submit" : item.call.kind === "ajax" ? "ajax_call" : "ws_call";
-                const http = typeof pe.details?.http_status === "number" ? pe.details.http_status : null;
-                items.push({ ...base, outcome: "rechazado", error: { code: pe.code, message: pe.message, moodle_errorcode: pe.moodle_errorcode, stage, http_status: http } });
+            }
+
+            // En el piloto, verificar y persistir el comprobante de cada ítem apenas termina su envío.
+            if (isPilot) {
+                if (!(authError && dispatchedCount === 1 && r.error?.code === "AUTH_REQUIRED")) {
+                    await this.verifyItem(r, item, plan, intent, warnings, undoUntil);
+                    try {
+                        await this.setState(planId, { status: "en_ejecucion", updated_at: this.now().toISOString(), receipt: buildReceipt("en_curso") }, { required: true });
+                    } catch (e) {
+                        receiptPersistError = e;
+                        stop = true;
+                        break;
+                    }
+                }
             }
         }
 
@@ -708,32 +1273,16 @@ export class WriteEngine {
             throw authError;
         }
 
-        // Verificación por relectura.
-        const warnings: string[] = [];
-        const undoUntil: string[] = [];
-        for (const r of items) {
-            if (r.outcome !== "pendiente_verificar" && r.outcome !== "rechazado") continue;
-            const item = plan.items.find((i) => i.item_id === r.item_id)!;
-            try {
-                const v = await intent.verify(item, plan, this.ctx(), r.moodle_ids);
-                if (v.undo_until) undoUntil.push(v.undo_until);
-                r.verification = { checked: v.checked, differences: v.differences, note: v.note ?? r.verification.note };
-                r.moodle_ids = { ...r.moodle_ids, ...(v.moodle_ids ?? {}) };
-                if (r.outcome === "pendiente_verificar") r.outcome = v.outcome === "coincide" ? "verificado" : v.outcome === "difiere" ? "con_diferencias" : "sin_efecto";
-                else if (v.outcome !== "sin_efecto") {
-                    // Moodle rechazó pero algo cambió (p. ej. guardó una parte antes de fallar).
-                    r.outcome = "con_diferencias";
-                    warnings.push(`Ítem ${r.item_id}: Moodle rechazó la operación pero la relectura muestra cambios aplicados.`);
-                }
-            } catch (e) {
-                if (r.outcome === "pendiente_verificar") {
-                    r.outcome = "desconocido";
-                    r.verification.note = `No se pudo releer para verificar (${toPublicError(e).code}).`;
-                }
+        // Verificación por relectura para los ítems aún pendientes (intenciones no-piloto).
+        if (!isPilot) {
+            for (let idx = 0; idx < items.length; idx++) {
+                await this.verifyItem(items[idx]!, plan.items[idx]!, plan, intent, warnings, undoUntil);
             }
         }
-        const finalItems = items as ItemResult[];
+
+        const finalItems = items.map(toFinalItem);
         const { status, partial } = overallStatus(finalItems);
+        const brakeFailure = failureOf(plan, items as unknown as ItemResult[], status);
         if (partial) warnings.push(`Se aplicó una parte del plan: ${finalItems.filter(applied).length} de ${finalItems.length} ítems.`);
         const actionId = actionIdOf(planId);
         const differences = finalItems.flatMap((r) => r.verification.differences.map((d) => ({ ...d, item_id: r.item_id })));
@@ -755,23 +1304,121 @@ export class WriteEngine {
             warnings,
             audit_ref: `write-audit.jsonl#${actionId}`,
         };
-        await this.setState(planId, { status: "ejecutado", updated_at: result.executed_at, result });
+
+        const notSent = finalItems.every((r) => r.outcome === "no_ejecutado" || (r.outcome === "rechazado" && PRE_SEND_CODES.has(r.error?.code ?? "")));
+        const recordBestEffortAfterCloseFailure = async (cause: unknown) => {
+            const causeCode = toPublicError(cause).code;
+            if (isPilot) {
+                await this.setState(planId, { status: "en_ejecucion", updated_at: this.now().toISOString(), receipt: buildReceipt("cierre_fallido", causeCode) }).catch(() => undefined);
+            }
+            if (plan.undo_of && anyApplied) {
+                const origPlanId = planIdOfAction(plan.undo_of);
+                await this.deps.store
+                    .updatePlanState(origPlanId, (cur) => ({ ...cur, undone_by: actionId, state_version: (cur.state_version ?? 0) + 1 }))
+                    .catch(() => undefined);
+            }
+            try {
+                if (dispatchedCount > 0) {
+                    await this.recordOutcome(status, functions.length, messages, notSent ? null : brakeFailure, notSent ? null : probeId);
+                    progress.recorded = true;
+                }
+            } catch {
+                /* el finally se encarga de probeId si corresponde */
+            }
+            await this.audit({
+                event: "execution_close_failed",
+                action_id: actionId,
+                plan_id: planId,
+                plan_hash: sp.hash,
+                intent: plan.intent,
+                course_id: plan.course_id,
+                cause: causeCode,
+                status,
+                partial,
+                claim_retained: true,
+                items: finalItems.map((r) => ({ item_id: r.item_id, outcome: r.outcome, reconciliation_status: r.reconciliation_status })),
+                client,
+            }).catch(() => undefined);
+        };
+
+        // Guardar cierre final con control de concurrencia; si falla, NUNCA liberar claim ni recuperar permiso de envío.
+        if (receiptPersistError) {
+            await recordBestEffortAfterCloseFailure(receiptPersistError);
+            throw new CampusError(
+                "SERVICE_UNAVAILABLE",
+                "No se pudo guardar el comprobante durante la ejecución: no reintentes este plan. El permiso de envío sigue cerrado; consultá campus_get_plan y verificá en el Campus qué quedó incierto.",
+                {
+                    humanAction: "Consultá campus_get_plan (con reconcile=true en intenciones piloto) y revisá el estado real en el Campus antes de armar un plan nuevo.",
+                    details: {
+                        stage: "receipt_persist",
+                        layer: "write_store",
+                        plan_id: planId,
+                        claim_retained: true,
+                        cause: toPublicError(receiptPersistError).code,
+                        items: finalItems.map((i) => ({
+                            item_id: i.item_id,
+                            outcome: i.outcome,
+                            send_diagnosis: i.send_diagnosis,
+                            effect_evidence: i.effect_evidence,
+                            reconciliation_status: i.reconciliation_status,
+                        })),
+                    },
+                },
+            );
+        }
+        try {
+            await this.setState(
+                planId,
+                {
+                    status: "ejecutado",
+                    updated_at: result.executed_at,
+                    result,
+                    ...(isPilot ? { receipt: buildReceipt("completada") } : {}),
+                },
+                { required: true },
+            );
+        } catch (e) {
+            await recordBestEffortAfterCloseFailure(e);
+            throw new CampusError(
+                "SERVICE_UNAVAILABLE",
+                "No se pudo guardar el comprobante final del plan en el almacén: no reintentes este plan. Las escrituras ya emitidas conservan el bloqueo de uso único y el estado sigue incierto hasta verificar en campus_get_plan y en el Campus.",
+                {
+                    humanAction: "Consultá campus_get_plan (con reconcile=true en intenciones piloto) y verificá el estado real en el Campus; no vuelvas a ejecutar este plan.",
+                    details: {
+                        stage: "receipt_persist",
+                        layer: "write_store",
+                        plan_id: planId,
+                        claim_retained: true,
+                        cause: toPublicError(e).code,
+                        items: finalItems.map((i) => ({
+                            item_id: i.item_id,
+                            outcome: i.outcome,
+                            send_diagnosis: i.send_diagnosis,
+                            effect_evidence: i.effect_evidence,
+                            reconciliation_status: i.reconciliation_status,
+                        })),
+                    },
+                },
+            );
+        }
         if (plan.undo_of && anyApplied) {
             const origPlanId = planIdOfAction(plan.undo_of);
-            const orig = await this.deps.store.loadPlan(origPlanId);
-            if (orig) await this.deps.store.savePlanState(origPlanId, { ...orig.state, undone_by: actionId });
+            await this.deps.store
+                .updatePlanState(origPlanId, (cur) => ({ ...cur, undone_by: actionId, state_version: (cur.state_version ?? 0) + 1 }))
+                .catch(() => undefined);
         }
         // La escritura ya se emitió: si el almacén falla al registrar el freno, el resultado no se pierde (queda el aviso).
         try {
-            const notSent = finalItems.every((r) => r.outcome === "no_ejecutado" || (r.outcome === "rechazado" && PRE_SEND_CODES.has(r.error?.code ?? "")));
-        if (notSent && probeId) {
-            await this.deps.store.updateState((s) => (s.probe?.id === probeId ? releaseProbe(s, probeId) : null));
-            progress.recorded = true;
-        }
-        const brake = await this.recordOutcome(status, functions.length, messages, notSent ? null : failureOf(plan, finalItems, status), notSent ? null : probeId);
+            if (notSent && probeId) {
+                await this.deps.store.updateState((s) => (s.probe?.id === probeId ? releaseProbe(s, probeId) : null));
+                progress.recorded = true;
+            }
+            const brake = await this.recordOutcome(status, functions.length, messages, notSent ? null : brakeFailure, notSent ? null : probeId);
             progress.recorded = true;
             if (brake) warnings.push(brake);
         } catch (e) {
+            // Si la escritura terminó verificada y falló sólo registrar el freno, evitar que `finally` la re-clasifique como aplicado_desconocido.
+            if (status === "aplicado_verificado") progress.recorded = true;
             this.deps.logger.log("error", "brake_record_failed", { code: toPublicError(e).code });
             warnings.push("No se pudo registrar este resultado en el freno ni en el consumo del día (almacén de estado). La escritura y su verificación de arriba valen igual.");
         }
@@ -807,16 +1454,25 @@ export class WriteEngine {
             if (!item.uploads?.field) return this.deps.web.submitForm(c.fn, p.query, p.fields);
             const u = item.uploads;
             if (u.form_draft) {
-                // Archivos de una actividad (ADR-077): se editan en el borrador que sirve el formulario.
+                // Archivos de una actividad (ADR-077): se editan en el borrador privado que sirve el formulario (nunca toca material publicado si falla).
                 const field = u.field!;
                 const add = loadPlanFiles(u.files);
                 const remove = u.form_draft.remove;
-                return this.deps.web.submitForm(c.fn, p.query, p.fields, async (served) => {
-                    const ids = served.filter(([n]) => n === field).map(([, v]) => Number(v));
-                    if (ids.length !== 1 || !Number.isInteger(ids[0]) || ids[0]! <= 0) throw new CampusError("UNEXPECTED_RESPONSE", "El formulario no trae el borrador de archivos.");
-                    if (remove.length) await this.deps.transport.deleteDraft(ids[0]!, remove);
-                    if (add.length) await this.deps.transport.uploadDraft(add, ids[0]!);
-                });
+                let draftId: number | null = null;
+                try {
+                    return await this.deps.web.submitForm(c.fn, p.query, p.fields, async (served) => {
+                        const ids = served.filter(([n]) => n === field).map(([, v]) => Number(v));
+                        if (ids.length !== 1 || !Number.isInteger(ids[0]) || ids[0]! <= 0) throw new CampusError("UNEXPECTED_RESPONSE", "El formulario no trae el borrador de archivos.");
+                        draftId = ids[0]!;
+                        if (remove.length) await this.deps.transport.deleteDraft(draftId, remove);
+                        if (add.length) await this.deps.transport.uploadDraft(add, draftId);
+                    });
+                } catch (e) {
+                    if (!(e instanceof WriteUncertainError) && draftId !== null && add.length) {
+                        await this.deps.transport.deleteDraft(draftId, add.map((f) => f.filename)).catch(() => undefined);
+                    }
+                    throw e;
+                }
             }
             // Archivo del formulario (ADR-059): al borrador por el token y su itemid en el campo del filepicker.
             const files = loadPlanFiles(item.uploads.files);
@@ -846,14 +1502,33 @@ export class WriteEngine {
         try {
             return await this.deps.transport.call(c.fn, { ...c.params, options });
         } catch (e) {
-            if (!(e instanceof WriteUncertainError)) await this.deps.transport.deleteDraft(itemid, files.map((f) => f.filename)).catch(() => undefined);
+            if (!(e instanceof WriteUncertainError) && files.length) await this.deps.transport.deleteDraft(itemid, files.map((f) => f.filename)).catch(() => undefined);
             throw e;
         }
     }
 
-    private async setState(planId: string, state: PlanState) {
-        const prev = (await this.deps.store.loadPlan(planId))?.state;
-        await this.deps.store.savePlanState(planId, { ...state, ...(prev?.undone_by ? { undone_by: prev.undone_by } : {}) });
+    private async setState(planId: string, state: PlanState, opts: { required?: boolean } = {}) {
+        const res = await this.deps.store.updatePlanState(planId, (prev) => {
+            // Máquina de estados monótona: los estados terminales nunca se sobrescriben ni retrocede receipt.seq.
+            if (prev.status === "ejecutado" || prev.status === "obsoleto" || prev.status === "rechazado") return null;
+            if (state.status === "rechazado" && prev.status !== "pendiente") return null;
+            if (state.status === "pendiente" && prev.status !== "en_ejecucion") return null;
+            if (state.status === "en_ejecucion" && prev.status !== "pendiente" && prev.status !== "en_ejecucion") return null;
+            if (prev.receipt && state.receipt && state.receipt.seq <= prev.receipt.seq) return null;
+            return {
+                ...state,
+                ...(prev.undone_by ? { undone_by: prev.undone_by } : {}),
+                ...(state.receipt ? {} : prev.receipt && state.status !== "pendiente" && state.status !== "obsoleto" ? { receipt: prev.receipt } : {}),
+                state_version: (prev.state_version ?? 0) + 1,
+            };
+        });
+        if (opts.required && !res.changed) {
+            throw new CampusError("PLAN_ALREADY_EXECUTED", `El estado del plan ${planId} ya avanzó (${res.before.status}): no se sobrescribe ni se emite una nueva escritura.`, {
+                humanAction: "Consultá campus_get_plan para ver el estado vigente.",
+                details: { stage: "plan_state_cas", plan_id: planId, current_status: res.before.status, requested_status: state.status },
+            });
+        }
+        return res;
     }
 
     /**

@@ -45,10 +45,13 @@ const key = (ids: readonly number[]) => [...ids].sort((a, b) => a - b).join(",")
 async function readVersions(plan: Plan, ctx: IntentContext): Promise<Record<string, string | number | null>> {
     const out: Record<string, string | number | null> = {};
     for (const k of Object.keys(plan.preconditions.versions)) {
-        const [kind, a] = k.split(":");
+        const [kind, a, b] = k.split(":");
         if (kind === "groupings") out[k] = key((await groupingsOf(ctx, Number(a))).map((g) => g.id));
         else if (kind === "gmembers") out[k] = key(await membersOf(ctx, Number(a)));
-        else out[k] = null;
+        else if (kind === "groupingname") {
+            const g = (await groupingsOf(ctx, Number(a))).find((x) => x.id === Number(b));
+            out[k] = g ? (g.name ?? "") : null;
+        } else out[k] = null;
     }
     return out;
 }
@@ -62,7 +65,11 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext): Promise<I
     const x = item.expected;
     if (item.call.fn === "course_grouping_add") {
         const prior = new Set(x.prior_ids as number[]);
-        const g = (await groupingsOf(ctx, plan.course_id)).find((y) => !prior.has(y.id) && y.name === x.name);
+        const candidates = (await groupingsOf(ctx, plan.course_id)).filter((y) => !prior.has(y.id) && y.name === x.name);
+        if (candidates.length > 1) {
+            return { outcome: "desconocido", checked: ["agrupamiento"], differences: [], note: `Coincidencia ambigua: aparecieron ${candidates.length} agrupamientos «${String(x.name ?? "")}».` };
+        }
+        const g = candidates[0];
         if (!g) return { outcome: "sin_efecto", checked: ["agrupamiento"], differences: [{ field: "agrupamiento", expected: "creado", observed: "no aparece" }] };
         const differences = (g.idnumber ?? "") === x.idnumber ? [] : [{ field: "idnumber", expected: x.idnumber, observed: g.idnumber ?? null }];
         return { outcome: differences.length ? "difiere" : "coincide", checked: ["name", "idnumber"], differences, moodle_ids: { grouping_id: g.id } };
@@ -79,7 +86,7 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext): Promise<I
 
 async function reconcile(item: PlanItem, plan: Plan, ctx: IntentContext): Promise<Presence> {
     const v = await verify(item, plan, ctx);
-    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : "desconocido";
+    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : v.outcome === "desconocido" ? "ambiguo" : "desconocido";
 }
 
 const common = { readVersions, interpret, verify, reconcile };
@@ -138,22 +145,31 @@ export const createGroupingIntent: WriteIntent<typeof createShape> = {
     async undo(plan, result, ctx) {
         const id = result.items.find((r) => r.outcome === "verificado" || r.outcome === "con_diferencias")?.moodle_ids.grouping_id;
         if (!id) return { kind: "ninguno", reason: "No se conoce el agrupamiento creado." };
+        const current = (await groupingsOf(ctx, plan.course_id)).find((g) => g.id === id);
+        if (!current) return { kind: "ninguno", reason: `No se pudo confirmar el agrupamiento ${id} en el curso (puede haber sido borrado).` };
         const members = await membersOf(ctx, id);
         if (members.length) return { kind: "ninguno", reason: `El agrupamiento ya tiene ${members.length} grupo(s): quitálos primero (campus_plan_grouping_groups).` };
+        const currentName = current.name ?? "";
+        const originalName = String((plan.payload_preview as { name?: string }).name ?? "");
+        const renamed = Boolean(originalName && currentName !== originalName);
+        const displayName = currentName || String(id);
         const draft: PlanDraft = {
             intent: "create_grouping",
             capability: "manage_groups",
             course_id: plan.course_id,
             base_risk: "R2",
-            summary: `Deshacer: borrar el agrupamiento vacío ${id}.`,
-            payload_preview: { delete_grouping: id },
+            summary: `Deshacer: borrar el agrupamiento vacío «${displayName}» (${id}).`,
+            payload_preview: { delete_grouping: id, name: displayName, current_name: displayName, original_name: originalName, renamed_since_action: renamed },
             side_effects: ["Borra el agrupamiento (sin grupos). Las actividades que lo usaran pierden esa restricción."],
-            preconditions: { description: "El agrupamiento sigue sin grupos.", versions: { [`gmembers:${id}`]: "" } },
+            preconditions: {
+                description: "El agrupamiento sigue con el mismo nombre vigente y sin grupos.",
+                versions: { [`gmembers:${id}`]: "", [`groupingname:${plan.course_id}:${id}`]: currentName },
+            },
             undo: { kind: "ninguno", how: "Se puede volver a crear.", until: null },
-            warnings: [],
-            items: [{ item_id: "i1", description: `Borrar el agrupamiento ${id}`, call: { kind: "form", fn: "course_grouping_delete", params: { query: {}, fields: { id: String(id), delete: "1", confirm: "1" } } }, target: { course_id: plan.course_id, grouping_id: id }, expected: { deleted: true } }],
+            warnings: renamed ? [`El agrupamiento cambió de nombre desde la acción original («${originalName}» → «${displayName}»): revisá antes de confirmar.`] : [],
+            items: [{ item_id: "i1", description: `Borrar el agrupamiento ${id} «${displayName}»`, call: { kind: "form", fn: "course_grouping_delete", params: { query: {}, fields: { id: String(id), delete: "1", confirm: "1" } } }, target: { course_id: plan.course_id, grouping_id: id }, expected: { deleted: true } }],
             prior_state: {},
-            untrusted_fields: [],
+            untrusted_fields: ["payload_preview.current_name", "payload_preview.name"],
             teacher_text: {},
             undo_of: result.action_id,
         };

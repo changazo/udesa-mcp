@@ -125,8 +125,17 @@ export class WriteTransport {
             const itemids = new Set(ok.map((r) => r.itemid!));
             const failed = rows.data.filter((r) => r.errortype || !r.itemid);
             if (failed.length || itemids.size !== 1 || (intoItemid && !itemids.has(intoItemid))) {
-                const [itemid] = [...itemids];
-                if (itemid && ok.length) await this.deleteDraft(itemid, ok.map((r) => String(r.filename ?? ""))).catch(() => undefined);
+                const byItemid = new Map<number, string[]>();
+                for (const r of ok) {
+                    const name = typeof r.filename === "string" && r.filename.trim() ? r.filename : "";
+                    if (!name) continue;
+                    const list = byItemid.get(r.itemid!) ?? [];
+                    list.push(name);
+                    byItemid.set(r.itemid!, list);
+                }
+                for (const [id, names] of byItemid) {
+                    if (names.length) await this.deleteDraft(id, names).catch(() => undefined);
+                }
                 throw new CampusError("MOODLE_REJECTED", `Moodle no guardó ${failed.length || "algunos"} adjunto(s): ${failed.map((r) => `${r.filename ?? "?"} (${r.errortype ?? "sin itemid"})`).join(", ")}. No se publicó nada.`, { details: { stage: "upload_draft", http_status: res.status } });
             }
             return [...itemids][0]!;

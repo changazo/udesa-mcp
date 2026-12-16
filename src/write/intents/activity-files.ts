@@ -4,7 +4,7 @@ import type { IntentContext, Interpretation, ItemVerification, Presence, WriteIn
 import type { Plan, PlanDraft, PlanItem } from "../plan.js";
 import { ChatFile } from "../chat-files.js";
 import { describeLocalFiles, type PlanFile } from "../files.js";
-import { folderFiles } from "./content.js";
+import { folderFiles, verifyPublishedFileHashes } from "./content.js";
 import { requireH5pPackage } from "./h5p-package.js";
 
 /**
@@ -29,7 +29,20 @@ const ContentsSchema = z.array(
                     id: z.number().int(),
                     modname: z.string(),
                     name: z.string().nullable().optional(),
-                    contents: z.array(z.object({ type: z.string().nullable().optional(), filename: z.string().nullable().optional(), filepath: z.string().nullable().optional(), filesize: z.number().nullable().optional() })).nullable().optional(),
+                    contents: z
+                        .array(
+                            z.object({
+                                type: z.string().nullable().optional(),
+                                filename: z.string().nullable().optional(),
+                                filepath: z.string().nullable().optional(),
+                                filesize: z.number().nullable().optional(),
+                                timemodified: z.number().nullable().optional(),
+                                fileurl: z.string().nullable().optional(),
+                                sha256: z.string().nullable().optional(),
+                            }),
+                        )
+                        .nullable()
+                        .optional(),
                 }),
             )
             .default([]),
@@ -51,11 +64,25 @@ export async function moduleOf(ctx: IntentContext, courseId: number, cmid: numbe
     return m;
 }
 
+/** Huella de versión de archivos: nombre, tamaño y timemodified (si Moodle lo informa) para detectar reemplazos de igual tamaño. */
+function filesVersion(m: Awaited<ReturnType<typeof moduleOf>>, list: string[]): string {
+    const times = (m.contents ?? [])
+        .filter((f) => (f.type ?? "file") === "file" && typeof f.timemodified === "number")
+        .map((f) => `${f.filepath && f.filepath !== "/" ? f.filepath : ""}${f.filename ?? "?"}@${f.timemodified}`)
+        .sort();
+    return times.length ? JSON.stringify({ files: list, times }) : JSON.stringify(list);
+}
+
 async function readVersions(plan: Plan, ctx: IntentContext): Promise<Record<string, string | number | null>> {
     const out: Record<string, string | null> = {};
     for (const k of Object.keys(plan.preconditions.versions)) {
         const [kind, course, cmid] = k.split(":");
-        out[k] = kind === "cmfiles" ? JSON.stringify(await filesOf(ctx, Number(course), await moduleOf(ctx, Number(course), Number(cmid)))) : null;
+        if (kind === "cmfiles") {
+            const m = await moduleOf(ctx, Number(course), Number(cmid));
+            out[k] = filesVersion(m, await filesOf(ctx, Number(course), m));
+        } else {
+            out[k] = null;
+        }
     }
     return out;
 }
@@ -65,15 +92,60 @@ function interpret(): Interpretation {
 }
 
 async function verify(item: PlanItem, plan: Plan, ctx: IntentContext): Promise<ItemVerification> {
-    const now = await filesOf(ctx, plan.course_id, await moduleOf(ctx, plan.course_id, Number(item.target.cmid)));
+    const m = await moduleOf(ctx, plan.course_id, Number(item.target.cmid));
+    const now = await filesOf(ctx, plan.course_id, m);
     const want = item.expected.files as string[];
-    if (JSON.stringify(now) === JSON.stringify(want)) return { outcome: "coincide", checked: ["files"], differences: [] };
-    return { outcome: JSON.stringify(now) === JSON.stringify(item.expected.prior_files) ? "sin_efecto" : "difiere", checked: ["files"], differences: [{ field: "files", expected: want, observed: now }] };
+    const sameMetadataAsPrior = item.expected.same_metadata_as_prior === true;
+    const checked = ["files"];
+    if (JSON.stringify(now) !== JSON.stringify(want)) {
+        return { outcome: JSON.stringify(now) === JSON.stringify(item.expected.prior_files) ? "sin_efecto" : "difiere", checked, differences: [{ field: "files", expected: want, observed: now }], file_verification_level: "metadata" };
+    }
+    const hashes = item.expected.file_hashes as Record<string, string> | undefined;
+    if (hashes && Object.keys(hashes).length > 0 && m.modname !== "h5pactivity") {
+        const component = m.modname === "folder" ? "mod_folder" : "mod_resource";
+        const differences: { field: string; expected: unknown; observed: unknown }[] = [];
+        const fv = await verifyPublishedFileHashes(hashes, (m.contents ?? []).filter((c) => (c.type ?? "file") === "file"), ctx, differences, checked, component);
+        if (differences.length) {
+            return {
+                outcome: "difiere",
+                checked,
+                differences,
+                file_verification_level: fv.level,
+                ...(fv.note ? { note: fv.note } : {}),
+            };
+        }
+        if (sameMetadataAsPrior && fv.level !== "byte_hash_verified") {
+            return {
+                outcome: "desconocido",
+                checked,
+                differences: [],
+                file_verification_level: "metadata",
+                note: "El archivo reemplazado tiene el mismo nombre y tamaño que el anterior y no se pudo comprobar su hash de bytes: la verificación por metadatos no distingue si el reemplazo se aplicó.",
+            };
+        }
+        return {
+            outcome: "coincide",
+            checked,
+            differences: [],
+            file_verification_level: fv.level,
+            ...(fv.note ? { note: fv.note } : {}),
+        };
+    }
+    if (sameMetadataAsPrior) {
+        return {
+            outcome: "desconocido",
+            checked,
+            differences: [],
+            file_verification_level: "metadata",
+            note: "El archivo reemplazado tiene el mismo nombre y tamaño que el anterior y este tipo no admite comprobación de hash de bytes: no se puede confirmar que el reemplazo haya cambiado el contenido.",
+        };
+    }
+    return { outcome: "coincide", checked, differences: [], file_verification_level: "metadata" };
 }
 
 async function reconcile(item: PlanItem, plan: Plan, ctx: IntentContext): Promise<Presence> {
     const v = await verify(item, plan, ctx);
-    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : "desconocido";
+    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : v.outcome === "desconocido" ? "ambiguo" : "desconocido";
 }
 
 const nameOf = (entry: string) => entry.slice(0, entry.lastIndexOf(":"));
@@ -91,10 +163,14 @@ export function buildActivityFilesDraft(courseId: number, m: Awaited<ReturnType<
     for (const n of remove) if (!rootNames.has(n)) throw new CampusError("RESOURCE_OUT_OF_SCOPE", `«${n}» no está en la raíz de la carpeta.`);
     if (new Set(remove).size !== remove.length) throw new CampusError("WRITE_NOT_ALLOWED", "Un archivo aparece dos veces en remove_filenames.");
     const addNames = add.map((f) => f.filename);
-    if (new Set(addNames).size !== addNames.length) throw new CampusError("WRITE_NOT_ALLOWED", "Hay dos archivos nuevos con el mismo nombre.");
-    const clash = addNames.filter((n) => rootNames.has(n) && !remove.includes(n));
+    const addLower = addNames.map((n) => n.toLowerCase());
+    if (new Set(addLower).size !== addLower.length) throw new CampusError("WRITE_NOT_ALLOWED", "Hay dos archivos nuevos con el mismo nombre.");
+    const rootLower = new Set([...rootNames].map((n) => n.toLowerCase()));
+    const removeLower = new Set(remove.map((n) => n.toLowerCase()));
+    const clash = addNames.filter((n) => rootLower.has(n.toLowerCase()) && !removeLower.has(n.toLowerCase()));
     if (clash.length) throw new CampusError("WRITE_NOT_ALLOWED", `Ya hay un archivo con ese nombre: ${clash.join(", ")} (para reemplazarlo, quitalo en el mismo pedido).`);
     const files = [...prior.filter((e) => e.startsWith("/") || !remove.includes(nameOf(e))), ...add.map((f) => `${f.filename}:${f.size}`)].sort();
+    const sameMetadataAsPrior = JSON.stringify(files) === JSON.stringify(prior);
     if (kind === "folder" && !files.length) throw new CampusError("WRITE_NOT_ALLOWED", "La carpeta quedaría vacía: si es lo que querés, borrala con campus_plan_delete_content.");
     const destructive = remove.length > 0;
     const what = kind !== "folder" ? `reemplazar «${remove.join(", ")}» por «${addNames[0]}»` : [addNames.length ? `agregar ${addNames.join(", ")}` : null, remove.length ? `quitar ${remove.join(", ")}` : null].filter(Boolean).join("; ");
@@ -111,16 +187,24 @@ export function buildActivityFilesDraft(courseId: number, m: Awaited<ReturnType<
             ...(add.length ? ["Sube los archivos nuevos a tu borrador privado justo antes de guardar."] : []),
             ...(kind === "h5pactivity" ? ["Los intentos ya registrados se conservan, pero corresponden al paquete anterior. El Campus despliega el paquete nuevo la primera vez que alguien abre la actividad."] : []),
         ],
-        preconditions: { description: "Los archivos no cambiaron desde el plan.", versions: { [`cmfiles:${courseId}:${m.id}`]: JSON.stringify(prior) } },
+        preconditions: { description: "Los archivos no cambiaron desde el plan.", versions: { [`cmfiles:${courseId}:${m.id}`]: filesVersion(m, prior) } },
         undo: destructive ? { kind: "ninguno", how: "Un archivo quitado o reemplazado no se restaura: habría que volver a subirlo.", until: null } : { kind: "compensación", how: "Quitar los archivos agregados.", until: null },
-        warnings: ["Formulario web: requiere la sesión web del Campus. Abrirlo copia los archivos a un borrador privado."],
+        warnings: [
+            "Formulario web: requiere la sesión web del Campus. Abrirlo copia los archivos a un borrador privado.",
+            ...(sameMetadataAsPrior ? ["El archivo nuevo tiene el mismo nombre y tamaño que el anterior: sólo podrá verificarse como aplicado si Moodle expone lectura autorizada o huella SHA-256 de bytes."] : []),
+        ],
         items: [
             {
                 item_id: "i1",
                 description: `Archivos de la actividad ${m.id}: ${what}`,
                 call: { kind: "form", fn: `course_modedit_${kind}_update_files`, params: { query: { update: String(m.id) }, fields: { coursecontentnotification: "0" } } },
                 target: { course_id: courseId, cmid: m.id },
-                expected: { files, prior_files: prior },
+                expected: {
+                    files,
+                    prior_files: prior,
+                    ...(sameMetadataAsPrior ? { same_metadata_as_prior: true } : {}),
+                    ...(add.length ? { file_hashes: Object.fromEntries(add.map((f) => [f.filename, f.sha256])) } : {}),
+                },
                 uploads: { field: UPLOAD_FIELD[kind], files: add, form_draft: { remove } },
             },
         ],

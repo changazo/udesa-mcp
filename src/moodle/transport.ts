@@ -216,8 +216,11 @@ export class MoodleTransport {
      * Descarga un archivo de pluginfile con el token. Sólo mismo origen HTTPS y rutas de
      * pluginfile; cada redirección se revalida y una cross-origin se bloquea (FILE-01).
      */
-    async download(rawUrl: string, maxBytes: number): Promise<{ bytes: Uint8Array; contentType: string | null }> {
+    async download(rawUrl: string, maxBytes: number, validateUrl?: (url: string) => boolean): Promise<{ bytes: Uint8Array; contentType: string | null }> {
         let url = this.normalizeFileUrl(rawUrl);
+        if (validateUrl && !validateUrl(url)) {
+            throw new CampusError("RESOURCE_OUT_OF_SCOPE", "La URL del archivo no pertenece al área publicada permitida.");
+        }
         const correlationId = randomUUID();
         const started = Date.now();
         let outcome = "ok";
@@ -238,6 +241,9 @@ export class MoodleTransport {
                         await res.body?.cancel();
                         if (!location) throw new CampusError("UNEXPECTED_RESPONSE", "Redirección sin destino al descargar.");
                         url = this.normalizeFileUrl(new URL(location, url).toString(), "redirect");
+                        if (validateUrl && !validateUrl(url)) {
+                            throw new CampusError("RESOURCE_OUT_OF_SCOPE", "La redirección sale del área publicada permitida.");
+                        }
                         continue;
                     }
                     const contentType = res.headers.get("content-type");

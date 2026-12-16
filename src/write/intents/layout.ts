@@ -136,7 +136,13 @@ async function buildVisibility(input: VisibilityInput, ctx: IntentContext, undoO
             item_id: `i${items.length + 1}`,
             description: `${input.visible ? "Mostrar" : "Ocultar"} la sección ${n}`,
             call: { kind: "ajax", fn: "core_courseformat_update_course", params: { action: input.visible ? "section_show" : "section_hide", courseid: input.course_id, ids: [s.id] } },
-            target: { course_id: input.course_id, kind: "section", section: n, section_id: s.id },
+            target: {
+                course_id: input.course_id,
+                kind: "section",
+                section: n,
+                section_id: s.id,
+                ...(s.modules.length ? { section_cmids: s.modules.map((m) => m.id).join(",") } : {}),
+            },
             expected: { visible: input.visible, prior_visible: cur },
         });
     }
@@ -157,12 +163,19 @@ async function buildVisibility(input: VisibilityInput, ctx: IntentContext, undoO
         });
     }
     if (!items.length) throw new CampusError("WRITE_NOT_ALLOWED", "Ya está todo en ese estado: no hay nada que escribir.");
+    const allTargetNames = preview
+        .map((p) => (typeof p.name === "string" && p.name.trim() ? `«${p.name.trim()}»` : null))
+        .filter((x): x is string => x !== null);
+    const shownNames = allTargetNames.slice(0, 5);
+    const namesLabel = shownNames.length
+        ? `${shownNames.join(", ")}${allTargetNames.length > 5 ? ` y ${allTargetNames.length - 5} más` : ""}`
+        : "";
     return draft({
         intent: "visibility",
         capability: "course_visibility",
         course_id: input.course_id,
         base_risk: "R2",
-        summary: `${undoOf ? "Deshacer: " : ""}${input.visible ? "mostrar" : "ocultar"} ${items.length} elemento(s) del curso.`,
+        summary: `${undoOf ? "Deshacer: " : ""}${input.visible ? "mostrar" : "ocultar"} ${items.length} elemento(s) del curso${undoOf && namesLabel ? ` (${namesLabel})` : ""}.`,
         payload_preview: { changes: preview },
         side_effects: [input.visible ? "Los estudiantes pasan a ver estos elementos (sin aviso por correo)." : "Los estudiantes dejan de ver estos elementos.", "También cambia la visibilidad de sus eventos de calendario e ítems de calificación."],
         preconditions: { description: "Ningún elemento cambió desde el plan.", versions },
@@ -188,14 +201,24 @@ export const visibilityIntent: WriteIntent<typeof visibilityShape> = {
         const items = plan.items.filter((i) => ids.has(i.item_id));
         if (!items.length) return { kind: "ninguno", reason: "La acción no aplicó cambios." };
         const visible = items[0]!.expected.visible === true;
-        return {
-            kind: "plan",
-            draft: await buildVisibility(
-                { course_id: plan.course_id, visible: !visible, course_module_ids: items.filter((i) => i.target.kind === "cm").map((i) => Number(i.target.cmid)), section_numbers: items.filter((i) => i.target.kind === "section").map((i) => Number(i.target.section)) },
-                ctx,
-                result.action_id,
-            ),
-        };
+        const origNames = new Map<string, string>();
+        for (const ch of ((plan.payload_preview as { changes?: { course_module_id?: number; section?: number; name?: string | null }[] }).changes ?? [])) {
+            if (typeof ch.course_module_id === "number" && typeof ch.name === "string") origNames.set(`cm:${ch.course_module_id}`, ch.name);
+            if (typeof ch.section === "number" && typeof ch.name === "string") origNames.set(`section:${ch.section}`, ch.name);
+        }
+        const built = await buildVisibility(
+            { course_id: plan.course_id, visible: !visible, course_module_ids: items.filter((i) => i.target.kind === "cm").map((i) => Number(i.target.cmid)), section_numbers: items.filter((i) => i.target.kind === "section").map((i) => Number(i.target.section)) },
+            ctx,
+            result.action_id,
+        );
+        for (const ch of ((built.payload_preview as { changes?: { course_module_id?: number; section?: number; name?: string | null }[] }).changes ?? [])) {
+            const key = typeof ch.course_module_id === "number" ? `cm:${ch.course_module_id}` : typeof ch.section === "number" ? `section:${ch.section}` : null;
+            const prev = key ? origNames.get(key) : undefined;
+            if (prev && typeof ch.name === "string" && ch.name !== prev) {
+                built.warnings.push(`El destino cambió de nombre desde la acción original («${prev}» → «${ch.name}»): revisá antes de confirmar.`);
+            }
+        }
+        return { kind: "plan", draft: built };
     },
 };
 
@@ -232,7 +255,7 @@ async function buildMove(input: MoveInput, ctx: IntentContext, undoOf: string | 
         capability: "move_content",
         course_id: input.course_id,
         base_risk: "R1",
-        summary: `${undoOf ? "Deshacer: " : ""}mover la actividad ${input.course_module_id} de la sección ${l.section.section} a la ${input.to_section}${input.before_course_module_id ? ` (antes de ${input.before_course_module_id})` : " (al final)"}.`,
+        summary: `${undoOf ? "Deshacer: " : ""}mover la actividad ${input.course_module_id}${l.module.name ? ` «${l.module.name}»` : ""} de la sección ${l.section.section} a la ${input.to_section}${input.before_course_module_id ? ` (antes de ${input.before_course_module_id})` : " (al final)"}.`,
         payload_preview: { activity: { course_module_id: input.course_module_id, name: l.module.name ?? null }, from: { section: l.section.section, before: next }, to: { section: input.to_section, before: input.before_course_module_id ?? null } },
         side_effects: ["Cambia el orden de la página del curso. Sin notificaciones."],
         preconditions: { description: "La actividad no cambió de lugar desde el plan.", versions: { [`cm:${input.course_module_id}`]: `${l.section.section}:${l.index}:${l.module.visible ?? 1}:${l.module.name ?? ""}` } },

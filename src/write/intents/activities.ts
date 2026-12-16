@@ -55,15 +55,18 @@ function dateFields(key: DateKey, unix: number, tz: string): Record<string, stri
 
 // ---------- versiones ----------
 
-/** `section:<curso>:<número>` (existe) · `cm:<curso>:<cmid>` (existe). */
+/** `section:<curso>:<número>` (existe) · `cm:<curso>:<cmid>` (existe) · `cmname:<curso>:<cmid>` (nombre vigente). */
 async function readVersions(plan: Plan, ctx: IntentContext): Promise<Record<string, string | number | null>> {
-    const out: Record<string, number | null> = {};
+    const out: Record<string, string | number | null> = {};
     const c = await contents(ctx, plan.course_id);
     for (const key of Object.keys(plan.preconditions.versions)) {
         const [k, , n] = key.split(":");
         if (k === "section") out[key] = c.some((s) => s.section === Number(n)) ? 1 : null;
         else if (k === "cm") out[key] = c.some((s) => s.modules.some((m) => m.id === Number(n))) ? 1 : null;
-        else out[key] = null;
+        else if (k === "cmname") {
+            const m = c.flatMap((s) => s.modules).find((x) => x.id === Number(n));
+            out[key] = m ? (m.name ?? "") : null;
+        } else out[key] = null;
     }
     return out;
 }
@@ -88,7 +91,22 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext, known: Rec
     }
     const list = await assignments(ctx, plan.course_id);
     const created = Math.floor(Date.parse(plan.created_at) / 1000) - 120;
-    const a = known.cmid ? list.find((y) => y.cmid === known.cmid) : list.find((y) => y.name === x.name && (y.timemodified ?? 0) >= created);
+    const prior = Array.isArray(x.prior_cmids) ? new Set(x.prior_cmids as number[]) : null;
+    let a: (typeof list)[number] | undefined;
+    if (known.cmid) {
+        a = list.find((y) => y.cmid === known.cmid);
+    } else {
+        const candidates = list.filter((y) => y.name === x.name && (prior ? !prior.has(y.cmid) : (y.timemodified ?? 0) >= created));
+        if (candidates.length > 1) {
+            return {
+                outcome: "desconocido",
+                checked: ["tarea"],
+                differences: [],
+                note: `Coincidencia ambigua al reconstruir sin ID de Moodle: aparecieron ${candidates.length} tareas «${String(x.name ?? "")}». Revisá manualmente sin reintentar.`,
+            };
+        }
+        a = candidates[0];
+    }
     if (!a) return { outcome: "sin_efecto", checked: ["tarea"], differences: [{ field: "tarea", expected: "creada", observed: "no aparece en el curso" }] };
     const c = await contents(ctx, plan.course_id);
     const section = c.find((s) => s.modules.some((m) => m.id === a.cmid));
@@ -104,7 +122,7 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext, known: Rec
 
 async function reconcile(item: PlanItem, plan: Plan, ctx: IntentContext): Promise<Presence> {
     const v = await verify(item, plan, ctx, {});
-    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : "desconocido";
+    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : v.outcome === "desconocido" ? "ambiguo" : "desconocido";
 }
 
 const shape = {
@@ -206,7 +224,7 @@ export const createAssignmentIntent: WriteIntent<typeof shape> = {
                     description: `Nueva tarea «${input.name}» en la sección ${input.section}`,
                     call: { kind: "form", fn: "course_modedit_assign_add", params: { query: { add: "assign", course: String(input.course_id), section: String(input.section) }, fields } },
                     target: { course_id: input.course_id, section: input.section },
-                    expected: { name: input.name, section: input.section, visible, ...dates },
+                    expected: { name: input.name, section: input.section, visible, prior_cmids: c.flatMap((s) => s.modules.map((m) => m.id)), ...dates },
                 },
             ],
             prior_state: {},
@@ -216,11 +234,18 @@ export const createAssignmentIntent: WriteIntent<typeof shape> = {
         };
     },
 
-    async undo(plan, result) {
+    async undo(plan, result, ctx) {
         const r = result.items.find((i) => i.outcome === "verificado" || i.outcome === "con_diferencias" || i.outcome === "desconocido");
         const cmid = r?.moodle_ids.cmid;
         if (!r || !cmid) return { kind: "ninguno", reason: "No se conoce la actividad creada." };
-        const name = String(plan.items[0]!.expected.name);
+        const current = (await contents(ctx, plan.course_id)).flatMap((s) => s.modules).find((m) => m.id === cmid);
+        if (!current) {
+            return { kind: "ninguno", reason: `No se pudo confirmar la tarea ${cmid} en el curso (puede haber sido borrada o movida).` };
+        }
+        const currentName = current.name ?? "";
+        const originalName = String(plan.items[0]!.expected.name ?? "");
+        const renamed = Boolean(originalName && currentName !== originalName);
+        const displayName = currentName || "(sin nombre)";
         return {
             kind: "plan",
             draft: {
@@ -228,23 +253,33 @@ export const createAssignmentIntent: WriteIntent<typeof shape> = {
                 capability: "create_assignment",
                 course_id: plan.course_id,
                 base_risk: "R2",
-                summary: `Deshacer: borrar la tarea «${name}» (cmid ${cmid}).`,
-                payload_preview: { delete_activity: { cmid, name } },
+                summary: `Deshacer: borrar la tarea «${displayName}» (cmid ${cmid}).`,
+                payload_preview: {
+                    delete_activity: {
+                        cmid,
+                        name: displayName,
+                        current_name: displayName,
+                        original_name: originalName,
+                        renamed_since_action: renamed,
+                    },
+                },
                 side_effects: ["La tarea va a la papelera del curso (7 días). Se borran sus entregas, notas, ítem de calificación y eventos."],
-                preconditions: { description: "La actividad sigue en el curso.", versions: { [`cm:${plan.course_id}:${cmid}`]: 1 } },
+                preconditions: { description: "La tarea sigue en el curso con el mismo nombre vigente.", versions: { [`cmname:${plan.course_id}:${cmid}`]: currentName } },
                 undo: { kind: "ninguno", how: "Sólo restaurando desde la papelera, a mano (crea otro cmid).", until: null },
-                warnings: [],
+                warnings: renamed
+                    ? [`La tarea cambió de nombre desde la acción original («${originalName}» → «${displayName}»): revisá antes de confirmar.`]
+                    : [],
                 items: [
                     {
                         item_id: "i1",
-                        description: `Borrar la actividad ${cmid}`,
+                        description: `Borrar la actividad ${cmid} «${displayName}»`,
                         call: { kind: "ajax", fn: "core_courseformat_update_course", params: { action: "cm_delete", courseid: plan.course_id, ids: [cmid] } },
                         target: { course_id: plan.course_id, cmid },
                         expected: { deleted: true },
                     },
                 ],
                 prior_state: {},
-                untrusted_fields: [],
+                untrusted_fields: ["payload_preview.delete_activity.current_name", "payload_preview.delete_activity.name"],
                 teacher_text: {},
                 undo_of: result.action_id,
             },

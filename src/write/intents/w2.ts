@@ -146,7 +146,10 @@ async function readW2Versions(plan: Plan, ctx: IntentContext): Promise<Record<st
         const [a, b, c, d] = rest.map(Number);
         if (k === "allowed") out[key] = (await allowedTypes(ctx, a!)).sort().join(",");
         else if (k === "event") out[key] = (await courseEvents(ctx, a!, c! - 60, c! + 60, d!)).some((e) => e.id === b) ? 1 : null;
-        else if (k === "ext") out[key] = (await flagsOf(ctx, a!, b!)).extension;
+        else if (k === "eventinfo") {
+            const ev = (await courseEvents(ctx, a!, c! - 60, c! + 60, d!)).find((e) => e.id === b);
+            out[key] = ev ? (ev.name ?? "") : null;
+        } else if (k === "ext") out[key] = (await flagsOf(ctx, a!, b!)).extension;
         else if (k === "lock") out[key] = (await flagsOf(ctx, a!, b!)).locked ? 1 : 0;
         else if (k === "comment") out[key] = (await commentsOf(ctx, a!, b!)).some((x) => x.id === c) ? 1 : null;
         else out[key] = null;
@@ -195,11 +198,34 @@ async function verifyW2(item: PlanItem, plan: Plan, ctx: IntentContext, known: R
             const occ = Number(x.occurrences);
             const rows = await courseEvents(ctx, plan.course_id, start - 60, start + (occ - 1) * WEEK + 86_400, Number(x.groupid));
             const mine = await me(ctx);
-            const first = known.event_id
-                ? rows.find((e) => e.id === known.event_id)
-                : rows.find((e) => e.name === x.name && e.timestart === start && e.userid === mine && e.eventtype === x.eventtype);
+            let first: EventRow | undefined;
+            if (known.event_id) {
+                first = rows.find((e) => e.id === known.event_id);
+            } else {
+                const prior = Array.isArray(x.prior_event_ids) ? new Set(x.prior_event_ids as number[]) : null;
+                const candidates = rows.filter(
+                    (e) =>
+                        e.name === x.name &&
+                        e.timestart === start &&
+                        e.userid === mine &&
+                        e.eventtype === x.eventtype &&
+                        (e.groupid ?? 0) === Number(x.groupid) &&
+                        (!prior || !prior.has(e.id)),
+                );
+                if (candidates.length > 1) {
+                    return {
+                        outcome: "desconocido",
+                        checked: ["evento"],
+                        differences: [],
+                        note: `Coincidencia ambigua al reconstruir sin ID de Moodle: aparecieron ${candidates.length} eventos «${String(x.name ?? "")}» en el mismo inicio.`,
+                    };
+                }
+                first = candidates[0];
+            }
             if (!first) return { outcome: "sin_efecto", checked: ["evento"], differences: [{ field: "evento", expected: "creado", observed: "no aparece en el calendario" }] };
             const series = rows.filter((e) => e.id === first.id || (first.repeatid && e.repeatid === first.repeatid) || e.repeatid === first.id);
+            const confirmedIds = series.map((e) => e.id).sort((a, b) => a - b);
+            const idsComplete = confirmedIds.length === occ;
             const differences = [
                 ...diff("name", x.name, first.name ?? null),
                 ...diff("timestart", start, first.timestart ?? null),
@@ -208,7 +234,25 @@ async function verifyW2(item: PlanItem, plan: Plan, ctx: IntentContext, known: R
                 ...diff("groupid", x.groupid, first.groupid ?? 0),
                 ...diff("occurrences", occ, series.length),
             ];
-            return { outcome: differences.length ? "difiere" : "coincide", checked: ["name", "timestart", "timeduration", "eventtype", "groupid", "occurrences"], differences, moodle_ids: { event_id: first.id } };
+            return {
+                outcome: differences.length ? "difiere" : "coincide",
+                checked: ["name", "timestart", "timeduration", "eventtype", "groupid", "occurrences"],
+                differences,
+                moodle_ids: { event_id: first.id },
+                multi_effect: {
+                    expected_count: occ,
+                    observed_count: series.length,
+                    ids_complete: idsComplete,
+                    confirmed_ids: confirmedIds,
+                },
+                ...(occ > 1
+                    ? {
+                          note: idsComplete
+                              ? `Evento recurrente: se confirmaron las ${series.length} ocurrencias esperadas (listado de IDs completo: ${confirmedIds.join(", ")}).`
+                              : `Evento recurrente: se esperaban ${occ} ocurrencias y se encontraron ${series.length} (listado de IDs incompleto).`,
+                      }
+                    : {}),
+            };
         }
         case "core_calendar_delete_calendar_events": {
             const start = Number(t.timestart);
@@ -228,7 +272,16 @@ async function verifyW2(item: PlanItem, plan: Plan, ctx: IntentContext, known: R
         case "core_comment_add_comments": {
             const list = await commentsOf(ctx, Number(t.cmid), Number(t.submission_id));
             const mine = await me(ctx);
-            const c = known.comment_id ? list.find((x2) => x2.id === known.comment_id) : list.find((x2) => x2.userid === mine && comparable(x2.content) === x.content_text && (x2.timecreated ?? 0) >= Math.floor(Date.parse(plan.created_at) / 1000) - 120);
+            let c: (typeof list)[number] | undefined;
+            if (known.comment_id) {
+                c = list.find((x2) => x2.id === known.comment_id);
+            } else {
+                const candidates = list.filter((x2) => x2.userid === mine && comparable(x2.content) === x.content_text && (x2.timecreated ?? 0) >= Math.floor(Date.parse(plan.created_at) / 1000) - 120);
+                if (candidates.length > 1) {
+                    return { outcome: "desconocido", checked: ["comentario"], differences: [], note: `Coincidencia ambigua: aparecieron ${candidates.length} comentarios idénticos.` };
+                }
+                c = candidates[0];
+            }
             if (!c) return { outcome: "sin_efecto", checked: ["comentario"], differences: [{ field: "comentario", expected: "creado", observed: "no aparece" }] };
             const differences = [...diff("content", x.content_text, comparable(c.content)), ...diff("userid", mine, c.userid ?? null)];
             return { outcome: differences.length ? "difiere" : "coincide", checked: ["content", "userid"], differences, moodle_ids: { comment_id: c.id } };
@@ -244,7 +297,7 @@ async function verifyW2(item: PlanItem, plan: Plan, ctx: IntentContext, known: R
 
 async function reconcileW2(item: PlanItem, plan: Plan, ctx: IntentContext): Promise<Presence> {
     const v = await verifyW2(item, plan, ctx, {});
-    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : "desconocido";
+    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : v.outcome === "desconocido" ? "ambiguo" : "desconocido";
 }
 
 const common = { readVersions: readW2Versions, interpret: interpretW2, verify: verifyW2, reconcile: reconcileW2 };
@@ -296,6 +349,7 @@ export const calendarEventIntent: WriteIntent<typeof eventShape> = {
         const format: TextFormat = input.description_format ?? "markdown";
         const html = input.description ? toHtml(input.description, format) : "";
         const local = (u: number) => formatLocal(new Date(u * 1000), tz);
+        const priorEventIds = (await courseEvents(ctx, input.course_id, start - 60, start + (occurrences - 1) * WEEK + 86_400, input.group_id ?? 0)).map((e) => e.id);
         return {
             intent: "calendar_event",
             capability: "calendar_event",
@@ -328,7 +382,7 @@ export const calendarEventIntent: WriteIntent<typeof eventShape> = {
                         },
                     },
                     target: { course_id: input.course_id },
-                    expected: { name: input.name, timestart: start, timeduration: duration, eventtype: type, groupid: input.group_id ?? 0, occurrences },
+                    expected: { name: input.name, timestart: start, timeduration: duration, eventtype: type, groupid: input.group_id ?? 0, occurrences, prior_event_ids: priorEventIds },
                 },
             ],
             prior_state: {},
@@ -344,22 +398,50 @@ export const calendarEventIntent: WriteIntent<typeof eventShape> = {
         const x = applied[0]!.item.expected;
         const start = Number(x.timestart);
         const groupId = Number(x.groupid);
-        const rows = await courseEvents(ctx, plan.course_id, start - 60, start + (Number(x.occurrences) - 1) * WEEK + 86_400, groupId);
+        const expectedOcc = Number(x.occurrences);
         const firstId = applied[0]!.r.moodle_ids.event_id;
-        const first = rows.find((e) => e.id === firstId) ?? rows.find((e) => e.name === x.name && e.timestart === start);
-        if (!first) return { kind: "ninguno", reason: "Los eventos ya no están en el calendario." };
-        const series = rows.filter((e) => e.id === first.id || (first.repeatid && e.repeatid === first.repeatid) || e.repeatid === first.id).sort((a, b) => (b.timestart ?? 0) - (a.timestart ?? 0));
-        const versions: Record<string, number> = {};
+        const confirmedIds = applied[0]!.r.verification.multi_effect?.confirmed_ids ?? (firstId ? [firstId] : []);
+        if (!confirmedIds.length) {
+            return { kind: "ninguno", reason: "No se pudo confirmar de forma inequívoca ningún ID de evento creado: revisá y borrá manualmente en el calendario del Campus." };
+        }
+        const confirmedSet = new Set(confirmedIds);
+        const rows = await courseEvents(ctx, plan.course_id, start - 60, start + (expectedOcc - 1) * WEEK + 86_400, groupId);
+        const anchor = rows.find((e) => (firstId && e.id === firstId) || confirmedSet.has(e.id));
+        const series = rows
+            .filter(
+                (e) =>
+                    confirmedSet.has(e.id) ||
+                    (firstId !== undefined && (e.id === firstId || e.repeatid === firstId)) ||
+                    (anchor?.repeatid ? e.repeatid === anchor.repeatid : false),
+            )
+            .filter((e, i, all) => all.findIndex((y) => y.id === e.id) === i)
+            .sort((a, b) => (b.timestart ?? 0) - (a.timestart ?? 0));
+        if (!series.length) return { kind: "ninguno", reason: "Los eventos confirmados ya no están en el calendario." };
+        const originalName = String(x.name ?? "");
+        const primaryName = (anchor?.name ?? series[series.length - 1]!.name ?? "").trim();
+        const displayName = primaryName || "(sin nombre)";
+        const renamedEvents = series.filter((e) => originalName && (e.name ?? "") !== originalName);
+        const versions: Record<string, string | number> = {};
         const items: PlanItem[] = series.map((e, i) => {
-            versions[`event:${plan.course_id}:${e.id}:${e.timestart}:${groupId}`] = 1;
+            const ts = e.timestart ?? 0;
+            versions[`eventinfo:${plan.course_id}:${e.id}:${ts}:${groupId}`] = e.name ?? "";
             return {
                 item_id: `i${i + 1}`,
-                description: `Borrar el evento ${e.id} (${formatLocal(new Date((e.timestart ?? 0) * 1000), ctx.profile.read_profile.timezone)})`,
+                description: `Borrar el evento ${e.id} «${e.name ?? displayName}» (${formatLocal(new Date(ts * 1000), ctx.profile.read_profile.timezone)})`,
                 call: { fn: "core_calendar_delete_calendar_events", params: { events: [{ eventid: e.id, repeat: 0 }] } },
-                target: { course_id: plan.course_id, event_id: e.id, timestart: e.timestart ?? 0, group_id: groupId },
+                target: { course_id: plan.course_id, event_id: e.id, timestart: ts, group_id: groupId },
                 expected: { deleted: true },
             };
         });
+        const undoWarnings: string[] = [];
+        if (renamedEvents.length) {
+            const list = renamedEvents.map((e) => `#${e.id} «${e.name ?? "(sin nombre)"}»`).join(", ");
+            undoWarnings.push(`El nombre vigente cambió en ${renamedEvents.length} ocurrencia(s) respecto de «${originalName}» (${list}): revisá antes de confirmar.`);
+        }
+        if (series.length !== expectedOcc) {
+            undoWarnings.push(`La acción original pidió ${expectedOcc} ocurrencias, pero en el calendario vigente aparecen ${series.length}. Se borrarán únicamente las ocurrencias confirmadas.`);
+        }
+        const summaryNames = [...new Set(series.map((e) => `«${(e.name ?? "").trim() || "(sin nombre)"}»`))];
         return {
             kind: "plan",
             draft: {
@@ -367,15 +449,21 @@ export const calendarEventIntent: WriteIntent<typeof eventShape> = {
                 capability: "calendar_event",
                 course_id: plan.course_id,
                 base_risk: "R2",
-                summary: `Deshacer: borrar ${items.length} ocurrencia/s del evento «${x.name}».`,
-                payload_preview: { delete_events: series.map((e) => e.id) },
+                summary: `Deshacer: borrar ${items.length} ocurrencia/s del evento ${summaryNames.slice(0, 3).join(", ")}${summaryNames.length > 3 ? ` y ${summaryNames.length - 3} nombre(s) más` : ""}.`,
+                payload_preview: {
+                    delete_events: series.map((e) => ({ event_id: e.id, current_name: e.name ?? null })),
+                    current_name: displayName,
+                    original_name: originalName,
+                    expected_occurrences: expectedOcc,
+                    observed_occurrences: series.length,
+                },
                 side_effects: ["Borra los eventos del calendario (irreversible). Sin notificaciones."],
-                preconditions: { description: "Los eventos siguen existiendo.", versions },
+                preconditions: { description: "Los eventos siguen existiendo con su nombre vigente.", versions },
                 undo: { kind: "ninguno", how: "El borrado no se puede deshacer.", until: null },
-                warnings: [],
+                warnings: undoWarnings,
                 items,
                 prior_state: {},
-                untrusted_fields: [],
+                untrusted_fields: ["payload_preview.current_name", "payload_preview.delete_events[].current_name"],
                 teacher_text: {},
                 undo_of: result.action_id,
             },

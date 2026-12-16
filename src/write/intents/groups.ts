@@ -53,7 +53,10 @@ async function readVersions(plan: Plan, ctx: IntentContext): Promise<Record<stri
             const g = await userGroups(ctx, Number(a), Number(b));
             out[k] = g ? key(g) : null;
         } else if (kind === "groupsize") out[k] = (await groupsOf(ctx, Number(a))).some((g) => g.id === Number(b)) ? await membersOf(ctx, Number(a), Number(b)) : null;
-        else out[k] = null;
+        else if (kind === "groupname") {
+            const g = (await groupsOf(ctx, Number(a))).find((x) => x.id === Number(b));
+            out[k] = g ? (g.name ?? "") : null;
+        } else out[k] = null;
     }
     return out;
 }
@@ -74,7 +77,16 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext, known: Rec
         case "course_group_add": {
             const groups = await groupsOf(ctx, plan.course_id);
             const prior = new Set(x.prior_group_ids as number[]);
-            const g = known.group_id ? groups.find((y) => y.id === known.group_id) : groups.find((y) => !prior.has(y.id) && y.name === x.name);
+            let g: (typeof groups)[number] | undefined;
+            if (known.group_id) {
+                g = groups.find((y) => y.id === known.group_id);
+            } else {
+                const candidates = groups.filter((y) => !prior.has(y.id) && y.name === x.name);
+                if (candidates.length > 1) {
+                    return { outcome: "desconocido", checked: ["grupo"], differences: [], note: `Coincidencia ambigua: aparecieron ${candidates.length} grupos «${String(x.name ?? "")}».` };
+                }
+                g = candidates[0];
+            }
             if (!g) return { outcome: "sin_efecto", checked: ["grupo"], differences: [{ field: "grupo", expected: "creado", observed: "no aparece" }] };
             const differences = [
                 ...(g.name === x.name ? [] : [{ field: "name", expected: x.name, observed: g.name ?? null }]),
@@ -105,7 +117,7 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext, known: Rec
 
 async function reconcile(item: PlanItem, plan: Plan, ctx: IntentContext): Promise<Presence> {
     const v = await verify(item, plan, ctx, {});
-    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : "desconocido";
+    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : v.outcome === "desconocido" ? "ambiguo" : "desconocido";
 }
 
 const common = { readVersions, interpret, verify, reconcile };
@@ -170,31 +182,39 @@ export const createGroupIntent: WriteIntent<typeof createShape> = {
     async undo(plan, result, ctx) {
         const groupId = result.items.find(applied)?.moodle_ids.group_id;
         if (!groupId) return { kind: "ninguno", reason: "No se conoce el grupo creado." };
+        const current = (await groupsOf(ctx, plan.course_id)).find((g) => g.id === groupId);
+        if (!current) return { kind: "ninguno", reason: `No se pudo confirmar el grupo ${groupId} en el curso (puede haber sido borrado).` };
         const members = await membersOf(ctx, plan.course_id, groupId);
         if (members > 0) return { kind: "ninguno", reason: `El grupo ya tiene ${members} miembro(s): borrarlo cambia el acceso y es R4. Quitá primero los miembros (campus_plan_group_members).` };
-        const name = String((plan.payload_preview as { name?: string }).name ?? groupId);
+        const currentName = current.name ?? "";
+        const originalName = String((plan.payload_preview as { name?: string }).name ?? "");
+        const renamed = Boolean(originalName && currentName !== originalName);
+        const displayName = currentName || String(groupId);
         const draft: PlanDraft = {
             intent: "create_group",
             capability: "manage_groups",
             course_id: plan.course_id,
             base_risk: "R2",
-            summary: `Deshacer: borrar el grupo vacío «${name}» (${groupId}).`,
-            payload_preview: { delete_group: groupId, name },
+            summary: `Deshacer: borrar el grupo vacío «${displayName}» (${groupId}).`,
+            payload_preview: { delete_group: groupId, name: displayName, current_name: displayName, original_name: originalName, renamed_since_action: renamed },
             side_effects: ["Borra el grupo (irreversible). Está vacío: no cambia el acceso de nadie."],
-            preconditions: { description: "El grupo sigue existiendo y sin miembros.", versions: { [`groupsize:${plan.course_id}:${groupId}`]: 0 } },
+            preconditions: {
+                description: "El grupo sigue existiendo con el mismo nombre vigente y sin miembros.",
+                versions: { [`groupsize:${plan.course_id}:${groupId}`]: 0, [`groupname:${plan.course_id}:${groupId}`]: currentName },
+            },
             undo: { kind: "ninguno", how: "El borrado no se puede deshacer (se puede volver a crear).", until: null },
-            warnings: [],
+            warnings: renamed ? [`El grupo cambió de nombre desde la acción original («${originalName}» → «${displayName}»): revisá antes de confirmar.`] : [],
             items: [
                 {
                     item_id: "i1",
-                    description: `Borrar el grupo ${groupId}`,
+                    description: `Borrar el grupo ${groupId} «${displayName}»`,
                     call: { kind: "form", fn: "course_group_delete", params: { query: {}, fields: { courseid: String(plan.course_id), groups: String(groupId), confirm: "1" } } },
                     target: { course_id: plan.course_id, group_id: groupId },
                     expected: { deleted: true },
                 },
             ],
             prior_state: {},
-            untrusted_fields: [],
+            untrusted_fields: ["payload_preview.current_name", "payload_preview.name"],
             teacher_text: {},
             undo_of: result.action_id,
         };

@@ -317,6 +317,13 @@ En los comandos de esta sección, `--profile` es el perfil de **escritura**: `ud
 3. No hay aprobación fuera del chat (ADR-061): el plan lo declara en `risk_reasons` y se ejecuta. Si es R3 o R4, trae `human_in_the_loop.present_to_user`: el agente se lo plantea al usuario y, si aprueba, ejecuta con `user_approval` (ADR-118). Sin eso, `CONFIRMATION_REQUIRED` y no se escribe nada. Si el perfil fija un umbral (`R1` o `R2`), en local se abre un **diálogo de Windows** con el plan y el código de 6 caracteres (o se aprueba con `write approve`), y en remoto, la página `/aprobar/<plan_id>`. En el sandbox, con `sandbox_confirmation: "cliente"`, la confirmación queda en el cliente aunque haya umbral (ADR-048).
 4. El servidor ejecuta, relee y devuelve `aplicado_verificado`, el único éxito pleno, o `aplicado_con_diferencias`, con campo, esperado y obtenido. Cualquier otro desenlace llega como error (`VERIFICATION_FAILED`, `MOODLE_REJECTED` o `PARTIAL_APPLIED`): no es un éxito.
 
+### Interrupciones, exclusión por destino e identidad de material (ADR-146)
+
+- **Comprobante paso a paso (piloto):** en `visibility`, `extension` y `submission_lock` el servidor guarda el comprobante de cada ítem **antes** de despachar y tras verificarlo (`send_diagnosis`, `effect_evidence` y `reconciliation_status`). Si el proceso o la red se cortan a mitad de un plan, **no se repite ni se vuelve a habilitar el plan**: consultá `campus_get_plan({ plan_id, reconcile: true })` (sólo lectura) para ver qué quedó verificado, qué sigue incierto y qué no llegó a enviarse antes de armar un plan nuevo.
+- **Exclusión por destino:** dos planes distintos de este MCP que apunten al mismo destino piloto no mutan al mismo tiempo (`PLAN_STALE` con `reason: "target_lock_conflict"`). No sustituye una exclusión global de Moodle frente a ediciones externas fuera del MCP.
+- **Identidad de archivos:** los planes de archivos comprueban nombres repetidos antes de subir, distinguen explícitamente `byte_hash_verified` (SHA-256 por lectura autorizada) de `metadata` (nombre/ruta/tamaño), y nunca adivinan ante coincidencias ambiguas sin ID.
+- **Múltiples efectos:** los eventos recurrentes informan `multi_effect` (`expected_count`, `observed_count`, `ids_complete`, `confirmed_ids`).
+
 ### Aprobar desde la terminal (sólo si el perfil fija un umbral)
 
 Con `"nunca"` no se usa. Con un umbral, si el diálogo no aparece o vence, el agente recibe `CONFIRMATION_REQUIRED`. Aprobá desde tu terminal:
@@ -334,6 +341,8 @@ node build/cli.js write approve <plan_id> --profile udesa-docente-escritura
 ### Deshacer
 
 Pedile al agente `campus_undo_action(action_id)`. Arma un plan de deshacer, que se ejecuta con `campus_execute_plan` como cualquier escritura. Cada plan dice qué tipo de deshacer tiene y hasta cuándo vale. Por ejemplo, un aviso borrado dentro de los 5 minutos de publicado (maxeditingtime de UdeSA, ADR-100) no manda el correo; un mensaje privado no se puede deshacer.
+
+Antes de armar un borrado o reversión sobre actividades, grupos, agrupamientos, eventos recurrentes y planes piloto, `campus_undo_action` relee el destino vigente en Moodle: muestra su nombre actual (advirtiendo si cambió desde la acción original), rechaza si ya no puede confirmarse y fija ese nombre vigente en las precondiciones del plan de deshacer (si vuelve a cambiar antes de ejecutar, exige una previsualización nueva con `PLAN_STALE`, ADR-146).
 
 ### Deshabilitar, reanudar y auditar
 

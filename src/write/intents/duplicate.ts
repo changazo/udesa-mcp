@@ -24,10 +24,14 @@ async function modules(ctx: IntentContext, courseId: number) {
 }
 
 async function readVersions(plan: Plan, ctx: IntentContext): Promise<Record<string, string | number | null>> {
-    const out: Record<string, number | null> = {};
+    const out: Record<string, string | number | null> = {};
     for (const k of Object.keys(plan.preconditions.versions)) {
         const [kind, course, cmid] = k.split(":");
-        out[k] = kind === "cm" ? ((await modules(ctx, Number(course))).some((m) => m.id === Number(cmid)) ? 1 : null) : null;
+        if (kind === "cm") out[k] = (await modules(ctx, Number(course))).some((m) => m.id === Number(cmid)) ? 1 : null;
+        else if (kind === "cmname") {
+            const m = (await modules(ctx, Number(course))).find((x) => x.id === Number(cmid));
+            out[k] = m ? (m.name ?? "") : null;
+        } else out[k] = null;
     }
     return out;
 }
@@ -43,13 +47,22 @@ async function verify(item: PlanItem, plan: Plan, ctx: IntentContext): Promise<I
     }
     const x = item.expected as { modname: string; section: number; prior_ids: number[] };
     const prior = new Set(x.prior_ids);
-    const copy = (await modules(ctx, plan.course_id)).find((m) => !prior.has(m.id) && m.modname === x.modname && m.section === x.section);
+    const candidates = (await modules(ctx, plan.course_id)).filter((m) => !prior.has(m.id) && m.modname === x.modname && m.section === x.section);
+    if (candidates.length > 1) {
+        return {
+            outcome: "desconocido",
+            checked: ["copia"],
+            differences: [],
+            note: `Coincidencia ambigua: aparecieron ${candidates.length} actividades nuevas del tipo ${x.modname} en la sección ${x.section}.`,
+        };
+    }
+    const copy = candidates[0];
     return copy ? { outcome: "coincide", checked: ["copia"], differences: [], moodle_ids: { cmid: copy.id } } : { outcome: "sin_efecto", checked: ["copia"], differences: [{ field: "copia", expected: "creada", observed: "no aparece" }] };
 }
 
 async function reconcile(item: PlanItem, plan: Plan, ctx: IntentContext): Promise<Presence> {
     const v = await verify(item, plan, ctx);
-    return v.outcome === "coincide" ? "presente" : "ausente";
+    return v.outcome === "coincide" ? "presente" : v.outcome === "sin_efecto" ? "ausente" : v.outcome === "desconocido" ? "ambiguo" : "desconocido";
 }
 
 const shape = {
@@ -92,9 +105,13 @@ export const duplicateActivityIntent: WriteIntent<typeof shape> = {
             undo_of: null,
         };
     },
-    async undo(plan, result) {
+    async undo(plan, result, ctx) {
         const cmid = result.items[0]?.moodle_ids.cmid;
         if (!cmid) return { kind: "ninguno", reason: "No se conoce la copia." };
+        const current = (await modules(ctx, plan.course_id)).find((m) => m.id === cmid);
+        if (!current) return { kind: "ninguno", reason: `No se pudo confirmar la copia ${cmid} en el curso (puede haber sido borrada).` };
+        const currentName = current.name ?? "";
+        const displayName = currentName || "(sin nombre)";
         return {
             kind: "plan",
             draft: {
@@ -102,15 +119,15 @@ export const duplicateActivityIntent: WriteIntent<typeof shape> = {
                 capability: "create_content",
                 course_id: plan.course_id,
                 base_risk: "R2",
-                summary: `Deshacer: borrar la copia (cmid ${cmid}).`,
-                payload_preview: { delete_activity: { cmid } },
+                summary: `Deshacer: borrar la copia «${displayName}» (cmid ${cmid}).`,
+                payload_preview: { delete_activity: { cmid, name: displayName, current_name: displayName } },
                 side_effects: ["Va a la papelera del curso (7 días)."],
-                preconditions: { description: "La copia sigue en el curso.", versions: { [`cm:${plan.course_id}:${cmid}`]: 1 } },
+                preconditions: { description: "La copia sigue en el curso con el mismo nombre vigente.", versions: { [`cmname:${plan.course_id}:${cmid}`]: currentName } },
                 undo: { kind: "ninguno", how: "Sólo restaurando desde la papelera, a mano.", until: null },
                 warnings: [],
-                items: [{ item_id: "i1", description: `Borrar la copia ${cmid}`, call: { kind: "ajax", fn: "core_courseformat_update_course", params: { action: "cm_delete", courseid: plan.course_id, ids: [cmid] } }, target: { course_id: plan.course_id, cmid }, expected: { deleted: true } }],
+                items: [{ item_id: "i1", description: `Borrar la copia ${cmid} «${displayName}»`, call: { kind: "ajax", fn: "core_courseformat_update_course", params: { action: "cm_delete", courseid: plan.course_id, ids: [cmid] } }, target: { course_id: plan.course_id, cmid }, expected: { deleted: true } }],
                 prior_state: {},
-                untrusted_fields: [],
+                untrusted_fields: ["payload_preview.delete_activity.current_name", "payload_preview.delete_activity.name"],
                 teacher_text: {},
                 undo_of: result.action_id,
             },
