@@ -28,11 +28,11 @@ afterEach(() => {
     for (const p of panels.splice(0)) p.close();
 });
 
-function setupRemote(o: { moodleToken?: string; trustDays?: number; expectedUserId?: string; apiNetworkError?: boolean } = {}) {
+function setupRemote(o: { moodleToken?: string; trustDays?: number; expectedUserId?: string; apiNetworkError?: boolean; nowMs?: number } = {}) {
     const fake = new FakeMoodle();
     const kv = new MemoryKv();
     const logs: string[] = [];
-    const clock = { ms: NOW_UNIX * 1000 };
+    const clock = { ms: o.nowMs ?? NOW_UNIX * 1000 };
     let apiMode: "ok" | "invalid_token" | "network_error" | "other_user" = o.apiNetworkError ? "network_error" : o.moodleToken === "bad" ? "invalid_token" : "ok";
     const env = {
         PUBLIC_BASE_URL: BASE,
@@ -535,5 +535,73 @@ describe("Parte I (endurecimiento adversarial): precedencia, diagnóstico, escri
         expect(body).not.toContain("Comprobación terminada");
         expect(body).toContain("Paso 1 de 5");
         expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    });
+
+    it("sesión web inactiva con confianza vigente: aviso informativo, reapertura sin código (POST /reabrir) y fallback a código si Moodle la revocó", async () => {
+        const s = setupRemote({ trustDays: 25, nowMs: Date.now() });
+        const { cookie, html: initial } = await openRemotePanel(s);
+        const token = await mcpToken(s);
+        const beforeStatus = await callMcpTool(s, token, "campus_get_status", {});
+        const initialTrustExpires = beforeStatus.connection.device_trust.expires_at;
+
+        // Diagnóstico con API ok, sin sesión publicada y confianza vigente (25 días): tono informativo, no alarmante.
+        const diag1 = await postRemote(s, "diagnosticar", cookie, { form: formOf(initial, "diagnosticar")! });
+        const page1 = await (await getRemote(s, cookie, new URL(diag1.headers.get("location")!, BASE).search)).text();
+        expect(page1).toContain('role="status" class="info"');
+        expect(page1).toContain("ver estado de las capas");
+        expect(page1).not.toContain("ver detalle por componente abajo");
+        expect(page1).toContain("API activa · web inactiva");
+        expect(page1).toContain("sesión inactiva; con confianza vigente se reabre sola");
+        expect(page1).toContain("Reabrir sesión web (sin código)");
+        expect(page1).toContain('class="more-actions"');
+        expect(page1).toContain("Enviar código y renovar");
+        const reabrirToken = formOf(page1, "reabrir");
+        const iniciarToken = formOf(page1, "iniciar");
+        expect(reabrirToken).toBeTruthy();
+        expect(iniciarToken).toBeTruthy();
+
+        // Aislamiento CSRF: el token de «iniciar» no sirve para «reabrir» y sin Origin falla 403.
+        expect((await postRemote(s, "reabrir", cookie, { form: iniciarToken! })).status).toBe(409);
+        const noOrigin = await s.call("/admin/conexion/reabrir", {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+            body: new URLSearchParams({ form: reabrirToken! }),
+        });
+        expect(noOrigin.status).toBe(403);
+
+        // Reabrir con confianza vigente: 0 correos enviados, 303 a committed&diag=ready y preserva el vencimiento de la confianza.
+        const reopened = await postRemote(s, "reabrir", cookie, { form: reabrirToken! });
+        expect(reopened.status).toBe(303);
+        expect(reopened.headers.get("location")).toBe("/admin/conexion?estado=committed&diag=ready");
+        expect(s.login.emails).toHaveLength(0);
+        const okPage = await (await getRemote(s, cookie, "?estado=committed&diag=ready")).text();
+        expect(okPage).toContain('role="status" class="ok"');
+        expect(okPage).toContain("Conexión renovada y verificada.");
+        expect(okPage).toContain("Operativa");
+        const afterStatus = await callMcpTool(s, token, "campus_get_status", {});
+        expect(afterStatus.connection.web_session.state).toBe("ok");
+        expect(afterStatus.connection.device_trust.state).toBe("valid");
+        expect(afterStatus.connection.device_trust.expires_at).toBe(initialTrustExpires);
+
+        // Si pasan 5 h, la sesión web vence por inactividad y además Moodle revocó la confianza:
+        // el panel muestra «Sesión web inactiva» y POST /reabrir cae limpiamente al desafío de código (1 correo).
+        s.clock.ms += 5 * 3_600_000;
+        s.fake.web.sessions.clear();
+        s.login.trustTokens.clear();
+        const { cookie: cookie2, html: beforeDiag2 } = await openRemotePanel(s);
+        const diag2 = await postRemote(s, "diagnosticar", cookie2, { form: formOf(beforeDiag2, "diagnosticar")! });
+        const page2 = await (await getRemote(s, cookie2, new URL(diag2.headers.get("location")!, BASE).search)).text();
+        expect(page2).toContain("Sesión web inactiva");
+        expect(page2).toContain("4 horas sin uso");
+        const fallback = await postRemote(s, "reabrir", cookie2, { form: formOf(page2, "reabrir")! });
+        expect(fallback.status).toBe(303);
+        expect(fallback.headers.get("location")).toBe("/admin/conexion?estado=awaiting_code");
+        expect(s.login.emails).toHaveLength(1);
+
+        // Severidad de avisos en errores (con y sin motivo).
+        const errOtp = await (await getRemote(s, cookie2, "?estado=failed&motivo=otp_rejected")).text();
+        expect(errOtp).toContain('role="status" class="err"');
+        const errGeneric = await (await getRemote(s, cookie2, "?estado=failed")).text();
+        expect(errGeneric).toContain('role="status" class="err"');
     });
 });

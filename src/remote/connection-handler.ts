@@ -24,7 +24,7 @@ export const CONNECTION_PATH = "/admin/conexion";
 const BIND_COOKIE = "__Host-campus_connection";
 const FORM_TTL_S = 600;
 const MAX_FORM_BYTES = 4096;
-export const PANEL_ACTIONS = ["iniciar", "completar", "cancelar", "diagnosticar", "activar"] as const;
+export const PANEL_ACTIONS = ["iniciar", "reabrir", "completar", "cancelar", "diagnosticar", "activar"] as const;
 type Action = (typeof PANEL_ACTIONS)[number];
 const STATES: RenewalState[] = ["idle", "starting", "awaiting_code", "submitting", "candidate_ready", "committed", "failed", "uncertain", "expired", "cancelled", "superseded"];
 const DIAG_RESULTS = new Set(["ready", "partial", "failed", "pending"]);
@@ -182,7 +182,7 @@ function remaining(iso: string | null, now: Date): string {
     return hours >= 1 ? `faltan ${hours} hora(s), menos de un día` : "falta menos de una hora";
 }
 
-type BadgeTone = "ok" | "err" | "warn" | "muted";
+type BadgeTone = "ok" | "err" | "warn" | "info" | "muted";
 interface StatusRow {
     label: string;
     badge: string;
@@ -340,6 +340,7 @@ export async function handlePanel(req: Request, path: string, env: PanelEnv, con
     }
     let out: RenewalOutcome;
     if (action === "iniciar") out = await conn.start(bh, { rearm: form.get("rearm") === "1" });
+    else if (action === "reabrir") out = await conn.start(bh, { reuseTrust: true });
     else if (action === "completar") out = await conn.complete(token.renewal_id ?? "", form.get("code") ?? "", bh);
     else if (action === "cancelar") out = await conn.cancel(token.renewal_id ?? "", bh);
     else if (action === "activar") out = await conn.activate();
@@ -406,14 +407,6 @@ async function renderPage(req: Request, env: PanelEnv, conn: ConnectionService |
     const rawStep = url.searchParams.get("paso");
     const stepNum = rawStep && /^[1-5]$/.test(rawStep) ? Number(rawStep) : 1;
 
-    let flash = "";
-    if (url.searchParams.get("codigo") === "formato") flash = "El código son seis dígitos: no se envió nada.";
-    else if (flashState === "committed") flash = diag === "ready" ? "Conexión renovada y verificada." : "La renovación quedó guardada. No pudimos comprobar la conexión.";
-    else if (flashState === "failed" && flashReason === "otp_rejected") flash = "El Campus no aceptó el código: puede ser incorrecto o haber vencido.";
-    else if (flashState === "failed" && flashReason) flash = reasonMessage(flashReason);
-    else if (flashState === "idle" && diag) flash = diag === "ready" ? "Comprobación terminada: todos los componentes respondieron bien." : "Comprobación terminada con problemas (ver detalle por componente abajo).";
-    else if (flashState && FLASH[flashState]) flash = FLASH[flashState]!;
-
     let rec;
     let status: Record<string, unknown>;
     try {
@@ -426,19 +419,75 @@ async function renderPage(req: Request, env: PanelEnv, conn: ConnectionService |
     const safePath = e(env.path);
     const forms = async (action: Action, label: string, extra = "", renewalId: string | null = null, secondary = false) => {
         const token = await env.signForm({ sub, action, bind: bh, renewal_id: renewalId, epoch: rec.config_epoch, generation: rec.auth_generation, jti: randomBytes(18).toString("base64url") });
-        return `<form method="post" action="${safePath}/${action}" style="margin-top:12px"><input type="hidden" name="form" value="${e(token)}">${extra}<button type="submit"${secondary ? ' class="secondary"' : ""}>${e(label)}</button></form>`;
+        return `<form method="post" action="${safePath}/${action}"><input type="hidden" name="form" value="${e(token)}">${extra}<button type="submit"${secondary ? ' class="secondary"' : ""}>${e(label)}</button></form>`;
     };
     const trust = (status.device_trust as { state: string; expires_at: string | null; checked_at?: string | null; method?: string | null } | undefined) ?? { state: "unknown", expires_at: null };
     const persistenceStatus = status.persistence as { state?: string; reason?: string | null; checked_at?: string | null; method?: string | null } | undefined;
     const persistenceFailed = persistenceStatus?.state === "failed";
     const lastCurrent = rec.last_diagnostic && rec.last_diagnostic.auth_generation === rec.auth_generation && rec.last_diagnostic.config_epoch === rec.config_epoch && rec.last_diagnostic.result !== "pending" ? rec.last_diagnostic : null;
     const supersededAt = !lastCurrent && rec.last_diagnostic?.finished_at ? rec.last_diagnostic.finished_at : null;
+    const p = rec.control.pending;
+    const r: ConnectionReason | null = persistenceFailed
+        ? ((persistenceStatus?.reason && (CONNECTION_REASONS as readonly string[]).includes(persistenceStatus.reason) ? persistenceStatus.reason : "kv_unavailable") as ConnectionReason)
+        : conn.reasonOf(rec);
+    const awaitingInThisBrowser = !!(p && p.state === "awaiting_code" && Date.parse(p.expires_at) > t.getTime() && p.browser_hash === bh);
+    const apiOk = lastCurrent?.checks.api_token.state === "ok";
+    const idleSessionWithValidTrust =
+        conn.config.mode === "enabled" &&
+        !persistenceFailed &&
+        !awaitingInThisBrowser &&
+        trust.state === "valid" &&
+        (r === "session_expired" || (r === null && !rec.active?.session_sealed));
+
+    let flash = "";
+    let flashTone: "ok" | "err" | "warn" | "info" = "warn";
+    if (url.searchParams.get("codigo") === "formato") {
+        flash = "El código son seis dígitos: no se envió nada.";
+        flashTone = "err";
+    } else if (flashState === "committed") {
+        flash = diag === "ready" ? "Conexión renovada y verificada." : "La renovación quedó guardada. No pudimos comprobar la conexión.";
+        flashTone = diag === "ready" ? "ok" : "warn";
+    } else if (flashState === "failed" && flashReason === "otp_rejected") {
+        flash = "El Campus no aceptó el código: puede ser incorrecto o haber vencido.";
+        flashTone = "err";
+    } else if (flashState === "failed" && flashReason) {
+        flash = reasonMessage(flashReason);
+        flashTone = "err";
+    } else if (flashState === "failed") {
+        flash = "No se pudo completar la operación. Revisá el estado de las capas.";
+        flashTone = "err";
+    } else if (flashState === "idle" && diag) {
+        if (diag === "ready") {
+            flash = "Comprobación terminada: todos los componentes respondieron bien.";
+            flashTone = "ok";
+        } else if (diag === "partial" && idleSessionWithValidTrust) {
+            flash = apiOk
+                ? "Comprobación terminada: la API funciona y la sesión web está inactiva (ver estado de las capas)."
+                : "Comprobación terminada: la sesión web está inactiva (ver estado de las capas).";
+            flashTone = "info";
+        } else {
+            flash = "Comprobación terminada con problemas (ver estado de las capas).";
+            flashTone = "warn";
+        }
+    } else if (flashState && FLASH[flashState]) {
+        flash = FLASH[flashState]!;
+        if (flashState === "awaiting_code" || flashState === "cancelled" || flashState === "starting" || flashState === "submitting") flashTone = "info";
+    }
+
     const trustLabel: Record<string, string> = { valid: "vigente", expiring: "vence pronto", expired: "vencida", missing: "no hay", not_applicable: "no aplica (sin login automático)" };
     const trustTone: Record<string, BadgeTone> = { valid: "ok", expiring: "warn", expired: "err", missing: "err", not_applicable: "muted" };
     const trustDetails: string[] = [];
     if (trust.expires_at && trust.state !== "not_applicable") trustDetails.push(`hasta ${localTime(trust.expires_at)} (${remaining(trust.expires_at, t)})`);
     if (trust.checked_at) trustDetails.push(localTime(trust.checked_at));
     if (trust.method) trustDetails.push(`vía ${trust.method}`);
+    const webFailedIdle = idleSessionWithValidTrust && lastCurrent?.checks.web_session.state === "failed";
+    const webRow: StatusRow = checkRow(
+        "Sesión web",
+        lastCurrent?.checks.web_session ?? null,
+        supersededAt,
+        webFailedIdle ? "sesión inactiva; con confianza vigente se reabre sola" : undefined,
+    );
+    if (webFailedIdle) webRow.tone = "warn";
     const persistenceRow: StatusRow = persistenceFailed
         ? {
               label: "Persistencia",
@@ -470,10 +519,9 @@ async function renderPage(req: Request, env: PanelEnv, conn: ConnectionService |
                 detail: `anterior (${localTime(supersededAt)}), no prueba el estado actual`,
             }
           : { label: "Última comprobación", badge: "sin comprobar en esta generación", tone: "muted" };
-    const statusRows: StatusRow[] = [
+    const coreRows: StatusRow[] = [
         checkRow("API de Moodle (token)", lastCurrent?.checks.api_token ?? null, supersededAt),
-        checkRow("Sesión web", lastCurrent?.checks.web_session ?? null, supersededAt),
-        publishedRow,
+        webRow,
         {
             label: "Confianza del dispositivo",
             badge: trustLabel[trust.state] ?? "desconocida",
@@ -482,19 +530,50 @@ async function renderPage(req: Request, env: PanelEnv, conn: ConnectionService |
         },
         checkRow("Identidad", lastCurrent?.checks.identity ?? null, supersededAt, `cuenta esperada: userid ${conn.expectedUserId}`),
         persistenceRow,
-        lastDiagRow,
     ];
-    const statusCard = `<aside class="panel-status" aria-label="Estado de las capas"><h2>Estado de las capas</h2><div class="status-list">${statusRows
-        .map(
-            (row) =>
-                `<div class="status-row"><div class="status-head"><span class="status-label">${e(row.label)}</span><span class="badge badge-${row.tone}">${e(row.badge)}</span></div>${row.detail ? `<span class="status-detail">${e(row.detail)}</span>` : ""}</div>`,
-        )
-        .join("")}</div></aside>`;
+    const metaRows: StatusRow[] = [publishedRow, lastDiagRow];
+    const renderRow = (row: StatusRow) =>
+        `<div class="status-row"><div class="status-head"><span class="status-label">${e(row.label)}</span><span class="badge badge-${row.tone}">${e(row.badge)}</span></div>${row.detail ? `<span class="status-detail">${e(row.detail)}</span>` : ""}</div>`;
+    const statusCard = `<aside class="panel-status" aria-label="Estado de las capas"><h2>Estado de las capas</h2><div class="status-list">${coreRows.map(renderRow).join("")}<div class="status-sep">Registro</div>${metaRows.map(renderRow).join("")}</div></aside>`;
 
-    const p = rec.control.pending;
-    const r: ConnectionReason | null = persistenceFailed
-        ? ((persistenceStatus?.reason && (CONNECTION_REASONS as readonly string[]).includes(persistenceStatus.reason) ? persistenceStatus.reason : "kv_unavailable") as ConnectionReason)
-        : conn.reasonOf(rec);
+    const configReasons = ["credentials_rejected", "manual_disable", "config_incomplete", "config_conflict", "kv_unavailable", "stale_instance"];
+    let summaryLabel = "Sin comprobar";
+    let summaryTone: BadgeTone = "muted";
+    if (r === "identity_mismatch" || r === "api_token_invalid") {
+        summaryLabel = "Requiere acción";
+        summaryTone = "err";
+    } else if (r === "api_unreachable") {
+        summaryLabel = "Sin respuesta del Campus";
+        summaryTone = "warn";
+    } else if (r === "activation_pending") {
+        summaryLabel = "Pendiente de activar";
+        summaryTone = "info";
+    } else if (awaitingInThisBrowser) {
+        summaryLabel = "Esperando código";
+        summaryTone = "info";
+    } else if (r === "renewal_in_progress") {
+        summaryLabel = "Renovación en curso";
+        summaryTone = "info";
+    } else if (r === "attempt_uncertain") {
+        summaryLabel = "Revisar intento";
+        summaryTone = "warn";
+    } else if (r && configReasons.includes(r)) {
+        summaryLabel = "Revisar configuración";
+        summaryTone = "warn";
+    } else if (idleSessionWithValidTrust) {
+        summaryLabel = apiOk ? "API activa · web inactiva" : "Web inactiva · confianza vigente";
+        summaryTone = "info";
+    } else if (conn.config.mode === "enabled" && (r === "trust_expired" || r === "trust_missing" || r === "session_expired" || r === "otp_rejected" || !rec.active?.session_sealed)) {
+        summaryLabel = "Sesión web pendiente";
+        summaryTone = "warn";
+    } else if (conn.config.mode === "enabled" && r === "trust_expiring") {
+        summaryLabel = lastCurrent?.result === "ready" ? "Operativa · confianza por vencer" : "Confianza por vencer";
+        summaryTone = "warn";
+    } else if (lastCurrent?.result === "ready") {
+        summaryLabel = "Operativa";
+        summaryTone = "ok";
+    }
+
     let main = "";
     let needsCopyScript = false;
     let includeTrailingVerify = true;
@@ -524,37 +603,55 @@ async function renderPage(req: Request, env: PanelEnv, conn: ConnectionService |
     // 3. API sin respuesta / timeout / indeterminada → Volver a comprobar (nunca traducir a inválido).
     else if (r === "api_unreachable") {
         includeTrailingVerify = false;
-        main = `<h2>Acción principal: Volver a comprobar</h2><p class="warn">${e(reasonMessage(r))}</p><p>No renueves ni revoques credenciales sin evidencia de rechazo. Volvé a comprobar cuando el Campus responda.</p>${await forms("diagnosticar", "Volver a comprobar")}`;
+        main = `<h2>Acción principal: Volver a comprobar</h2><p class="warn">${e(reasonMessage(r))}</p><p>No renueves ni revoques credenciales sin evidencia de rechazo. Volvé a comprobar cuando el Campus responda.</p><div class="btn-row">${await forms("diagnosticar", "Volver a comprobar")}</div>`;
     }
     // 4. Recuperación publicada pendiente de activar.
     else if (r === "activation_pending") {
-        main = `<h2>Acción principal: Activar y verificar recuperación</h2><p>Hay una configuración de recuperación publicada desde la PC que falta activar. Se verifican la API y la sesión publicada sin pedir contraseña ni código.</p>${await forms("activar", "Activar y verificar recuperación")}`;
+        includeTrailingVerify = false;
+        main = `<h2>Acción principal: Activar y verificar recuperación</h2><p>Hay una configuración de recuperación publicada desde la PC que falta activar. Se verifican la API y la sesión publicada sin pedir contraseña ni código.</p><div class="btn-row">${await forms("activar", "Activar y verificar recuperación")}${await forms("diagnosticar", "Verificar conexión", "", null, true)}</div>`;
     }
     // 5. Desafío activo esperando código en este navegador.
-    else if (p && p.state === "awaiting_code" && Date.parse(p.expires_at) > t.getTime() && p.browser_hash === bh) {
-        main = `${stepsHeader}<p>Ingresá el código de seis dígitos del correo que acabás de solicitar (vale hasta ${localTime(p.expires_at)}).</p>${await forms("completar", "Confirmar y verificar", `<label for="code">Código del correo</label><br><input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required style="font:inherit;font-size:1.3rem;letter-spacing:.2em;padding:8px;width:9em" aria-describedby="code-help"><p id="code-help" class="meta">Seis dígitos; podés pegarlo. Si el correo trae un enlace para avisar que no fuiste vos, no lo uses.</p>`, p.renewal_id)}${await forms("cancelar", "Cancelar", "", p.renewal_id, true)}<details style="margin-top:12px"><summary>No recibí el código</summary><p>Revisá la carpeta de spam del correo institucional y esperá un par de minutos. Si no llega, cancelá: podés iniciar otra renovación cuando se cumpla la pausa entre intentos (10 minutos después de un intento fallido).</p></details>`;
+    else if (awaitingInThisBrowser && p) {
+        main = `<h2>Ingresar código de verificación</h2>${stepsHeader}<p>Ingresá el código de seis dígitos del correo que acabás de solicitar (vale hasta ${localTime(p.expires_at)}).</p>${await forms("completar", "Confirmar y verificar", `<label for="code">Código del correo</label><br><input id="code" class="otp-input" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required aria-describedby="code-help"><p id="code-help" class="meta">Seis dígitos; podés pegarlo. Si el correo trae un enlace para avisar que no fuiste vos, no lo uses.</p>`, p.renewal_id)}${await forms("cancelar", "Cancelar", "", p.renewal_id, true)}<details class="more-actions"><summary>No recibí el código</summary><p class="meta">Revisá la carpeta de spam del correo institucional y esperá un par de minutos. Si no llega, cancelá: podés iniciar otra renovación cuando se cumpla la pausa entre intentos (10 minutos después de un intento fallido).</p></details>`;
     }
     // 6. Renovación en curso en otro navegador o proceso.
     else if (r === "renewal_in_progress") {
-        main = `<h2>Renovación en curso</h2><p>La renovación ya está en curso${p && p.browser_hash !== bh ? " (en otro navegador o proceso)" : ""}. Esperá y recargá esta página.</p>`;
+        main = `<h2>Renovación en curso</h2><p class="info">La renovación ya está en curso${p && p.browser_hash !== bh ? " (en otro navegador o proceso)" : ""}. Esperá y recargá esta página.</p>`;
     }
     // 7. Intento incierto tras un corte después de enviar credenciales/código.
     else if (r === "attempt_uncertain") {
         const claimOver = !p?.claim_until || Date.parse(p.claim_until) <= t.getTime();
-        main = `<h2>Revisar intento anterior</h2><p class="warn">No pudimos confirmar el resultado de un intento anterior. No vamos a reenviar el código automáticamente. Revisá tus sesiones en el Campus (Preferencias → Sesiones del navegador).</p>${claimOver ? await forms("iniciar", "Iniciar otra renovación", '<input type="hidden" name="rearm" value="1">') : "<p>Esperá unos minutos antes de iniciar otra.</p>"}`;
+        if (claimOver) {
+            includeTrailingVerify = false;
+            main = `<h2>Revisar intento anterior</h2><p class="warn">No pudimos confirmar el resultado de un intento anterior. No vamos a reenviar el código automáticamente. Revisá tus sesiones en el Campus (Preferencias → Sesiones del navegador).</p><div class="btn-row">${await forms("iniciar", "Iniciar otra renovación", '<input type="hidden" name="rearm" value="1">')}${await forms("diagnosticar", "Verificar conexión", "", null, true)}</div>`;
+        } else {
+            main = `<h2>Revisar intento anterior</h2><p class="warn">No pudimos confirmar el resultado de un intento anterior. No vamos a reenviar el código automáticamente. Revisá tus sesiones en el Campus (Preferencias → Sesiones del navegador).</p><p class="meta">Esperá unos minutos antes de iniciar otra.</p>`;
+        }
     }
     // 8. Problemas de configuración / almacén / corte manual (sin revocar sesión útil).
-    else if (r && ["credentials_rejected", "manual_disable", "config_incomplete", "config_conflict", "kv_unavailable", "stale_instance"].includes(r)) {
+    else if (r && configReasons.includes(r)) {
         main = `<h2>Acción principal: Resolver la configuración</h2><p class="warn">${e(reasonMessage(r))}</p>${
             r === "stale_instance" || r === "kv_unavailable" ? "<p>Recargá en unos minutos. No se revocó ninguna sesión útil.</p>" : env.texts.unresolvable(r, conn.profileId)
         }`;
     }
-    // 9. API operativa, sesión web necesita renovación (o todavía no hay sesión publicada).
+    // 9a. Sesión web inactiva (o aún sin publicar), pero confianza del dispositivo vigente:
+    // no hace falta pedir código ni alarmar; el login automático la reabre sola al usar una herramienta web.
+    else if (idleSessionWithValidTrust) {
+        includeTrailingVerify = false;
+        const trustUntil = `${localTime(trust.expires_at)} (${remaining(trust.expires_at, t)})`;
+        const heading = rec.active?.session_sealed ? "Sesión web inactiva" : "Sesión web sin publicar";
+        const explanation = rec.active?.session_sealed
+            ? `La sesión web venció por inactividad (dura unas 4 horas sin uso). Como la confianza del dispositivo está vigente hasta ${trustUntil}, se va a reabrir sola en la próxima consulta que la necesite, sin pedirte código.`
+            : `Todavía no hay una sesión web publicada, pero la confianza del dispositivo está vigente hasta ${trustUntil}. Se va a abrir sola en la próxima consulta que la necesite, o podés abrirla ahora sin pedir código.`;
+        const restNote = apiOk ? "Las herramientas REST ya están disponibles y no usan la sesión web." : "Las herramientas REST funcionan de forma independiente a la sesión web.";
+        main = `<h2>${e(heading)}</h2><p class="info">${e(explanation)}</p><p class="meta">${e(restNote)} Al pulsar el botón se inicia sesión reutilizando la confianza vigente (si el Campus la revocó, te va a pedir el código del correo).</p><div class="btn-row">${await forms("reabrir", "Reabrir sesión web (sin código)")}${await forms("diagnosticar", "Verificar conexión", "", null, true)}</div><details class="more-actions"><summary>Renovar confianza con código del correo</summary><p class="meta">Usalo solo si querés extender el vencimiento de la confianza antes de tiempo. ${e(env.texts.startNote)}</p>${await forms("iniciar", "Enviar código y renovar", "", null, true)}</details>`;
+    }
+    // 9b. API operativa, sesión web necesita renovación con código (confianza vencida/ausente/por vencer o código rechazado).
     else if (conn.config.mode === "enabled" && (r === "trust_expired" || r === "trust_missing" || r === "session_expired" || r === "otp_rejected" || !rec.active?.session_sealed)) {
-        const restOk = lastCurrent?.checks.api_token.state === "ok";
-        const restNote = restOk ? "Las herramientas REST siguen disponibles mientras renovás la sesión web." : "Las herramientas REST funcionan de forma independiente a la sesión web.";
+        includeTrailingVerify = false;
+        const restNote = apiOk ? "Las herramientas REST siguen disponibles mientras renovás la sesión web." : "Las herramientas REST funcionan de forma independiente a la sesión web.";
         const why = r === "otp_rejected" ? "El último código no fue aceptado: podés iniciar otra renovación." : "La sesión web del Campus necesita renovación desde el panel.";
-        main = `<h2>Acción principal: Renovar sesión web</h2>${stepsHeader}<p>${e(why)} ${e(restNote)}</p><p class="meta">${e(env.texts.startNote)}</p>${await forms("iniciar", "Enviar código y renovar")}`;
+        main = `<h2>Acción principal: Renovar sesión web</h2>${stepsHeader}<p>${e(why)} ${e(restNote)}</p><p class="meta">${e(env.texts.startNote)}</p><div class="btn-row">${await forms("iniciar", "Enviar código y renovar")}${await forms("diagnosticar", "Verificar conexión", "", null, true)}</div>`;
     }
     // 10. API y web operativas (o sin comprobar aún), confianza por vencer → acción secundaria «Renovar confianza».
     else if (conn.config.mode === "enabled" && r === "trust_expiring") {
@@ -562,24 +659,26 @@ async function renderPage(req: Request, env: PanelEnv, conn: ConnectionService |
         const trustBanner =
             lastCurrent?.result === "ready"
                 ? `<p class="ok">La conexión sigue operativa. La confianza del dispositivo vence el ${e(localTime(trust.expires_at))} (${e(remaining(trust.expires_at, t))}).</p>`
-                : `<p>La confianza del dispositivo vence el ${e(localTime(trust.expires_at))} (${e(remaining(trust.expires_at, t))}). Todavía no hay una comprobación en vivo de esta generación: usá «Verificar conexión» para confirmar el estado de la API y la sesión web.</p>`;
-        main = `${trustBanner}<h2>Acción principal: Verificar conexión</h2>${await forms("diagnosticar", "Verificar conexión")}<h2>Acción secundaria: Renovar confianza</h2><p class="meta">${e(env.texts.startNote)}</p>${await forms("iniciar", "Enviar código y renovar", "", null, true)}`;
+                : `<p class="info">La confianza del dispositivo vence el ${e(localTime(trust.expires_at))} (${e(remaining(trust.expires_at, t))}). Todavía no hay una comprobación en vivo de esta generación: usá «Verificar conexión» para confirmar el estado de la API y la sesión web.</p>`;
+        main = `<h2>Acción principal: Verificar conexión</h2>${trustBanner}<div class="btn-row">${await forms("diagnosticar", "Verificar conexión")}</div><div class="sub-action"><h2>Acción secundaria: Renovar confianza</h2><p class="meta">${e(env.texts.startNote)}</p>${await forms("iniciar", "Enviar código y renovar", "", null, true)}</div>`;
     }
     // 11. Todo operativo (sin incidencias conocidas).
     else if (conn.config.mode === "enabled") {
         includeTrailingVerify = false;
-        const okBanner = lastCurrent?.result === "ready" ? '<p class="ok">Conexión operativa: todos los componentes respondieron bien en la última comprobación.</p>' : '<p>Sin incidencias conocidas en el registro. Usá «Verificar conexión» para comprobar cada componente en vivo.</p>';
-        main = `${okBanner}<h2>Acción principal: Verificar conexión</h2>${await forms("diagnosticar", "Verificar conexión")}<details style="margin-top:14px"><summary>Acción secundaria: renovar confianza antes de que venza</summary><p class="meta" style="margin-top:8px">${e(env.texts.startNote)}</p>${await forms("iniciar", "Enviar código y renovar", "", null, true)}</details>`;
+        const okBanner = lastCurrent?.result === "ready" ? '<p class="ok">Conexión operativa: todos los componentes respondieron bien en la última comprobación.</p>' : '<p class="info">Sin incidencias conocidas en el registro. Usá «Verificar conexión» para comprobar cada componente en vivo.</p>';
+        main = `<h2>Acción principal: Verificar conexión</h2>${okBanner}<div class="btn-row">${await forms("diagnosticar", "Verificar conexión")}</div><details class="more-actions"><summary>Acción secundaria: renovar confianza antes de que venza</summary><p class="meta">${e(env.texts.startNote)}</p>${await forms("iniciar", "Enviar código y renovar", "", null, true)}</details>`;
     } else {
         main = env.texts.noAutologin;
     }
 
-    const recheck = includeTrailingVerify ? await forms("diagnosticar", "Verificar conexión", "", null, true) : "";
+    const subtitle = env.mode === "remote" ? `Remoto privado · ${env.path}` : "Esta PC · sólo acceso local";
+    const topbar = `<div class="panel-topbar"><p class="panel-subtitle">${e(subtitle)}</p><span class="badge badge-${summaryTone}">${e(summaryLabel)}</span></div>`;
+    const recheck = includeTrailingVerify ? `<div class="btn-row">${await forms("diagnosticar", "Verificar conexión", "", null, true)}</div>` : "";
     const nonce = needsCopyScript ? randomBytes(16).toString("base64") : undefined;
     const scriptTag = nonce ? `<script nonce="${nonce}">${COPY_SCRIPT}</script>` : "";
     return finish(
         env.title,
-        `${flash ? `<p role="status" class="warn">${e(flash)}</p>` : ""}<div class="panel-grid">${statusCard}<section class="panel-action" aria-label="Acción y diagnóstico">${main}${recheck}</section></div><p class="meta panel-footer">${e(env.texts.footer)}</p>${scriptTag}`,
+        `${topbar}${flash ? `<p role="status" class="${flashTone}">${e(flash)}</p>` : ""}<div class="panel-grid">${statusCard}<section class="panel-action" aria-label="Acción y diagnóstico">${main}${recheck}</section></div><p class="meta panel-footer">${e(env.texts.footer)}</p>${scriptTag}`,
         nonce,
     );
 }

@@ -586,8 +586,12 @@ export class ConnectionService {
         return null;
     }
 
-    /** POST «Enviar código y renovar»: reserva, inicia la candidata y deja el desafío listo para el código. */
-    async start(browserHash: string, opts: { rearm?: boolean } = {}): Promise<RenewalOutcome> {
+    /**
+     * POST «Enviar código y renovar» (o «Reabrir sesión web (sin código)» con `reuseTrust: true`):
+     * reserva, inicia la candidata y deja el desafío listo para el código (o publica directo si
+     * la confianza vigente fue aceptada por Moodle).
+     */
+    async start(browserHash: string, opts: { rearm?: boolean; reuseTrust?: boolean } = {}): Promise<RenewalOutcome> {
         let rec = await this.record();
         const blocked = this.startBlock(rec, !!opts.rearm);
         if (blocked) return blocked;
@@ -604,9 +608,14 @@ export class ConnectionService {
         });
         if (!reserved.changed) return this.startBlock(reserved.after ?? rec, !!opts.rearm) ?? this.outcome("failed", null, "renewal_in_progress", "La renovación ya está en curso.");
         rec = reserved.after!;
-        this.log("connection_renewal", { phase: "reserved", renewal_id: id });
+        const activeTrust = this.activeTrust(rec);
+        const ownTrust = activeTrust.find((c) => c.name === `MFA_TOKEN_${this.d.expectedUserId}`);
+        const canReuseTrust = !!opts.reuseTrust && trustState(rec.active?.trust_expires_at ?? null, now) === "valid" && !!ownTrust?.expires && ownTrust.expires * 1000 - now.getTime() >= TRUST_MARGIN_MS;
+        this.log("connection_renewal", { phase: "reserved", renewal_id: id, reuse_trust: canReuseTrust });
         // Renovación explícita: sin la confianza anterior (si no, Moodle la acepta sin emitir una nueva).
-        const remembered = this.activeTrust(rec).filter((c) => !TRUST_COOKIE.test(c.name));
+        // Reapertura de sesión inactiva con confianza vigente: conserva la confianza para no mandar correo;
+        // si el Campus igual la rechazó, continúa al desafío del código.
+        const remembered = canReuseTrust ? activeTrust : activeTrust.filter((c) => !TRUST_COOKIE.test(c.name));
         let begun;
         try {
             begun = await beginPasswordLogin(this.d.isolatedTransport(null), { username: this.cfg.login!.username, password: this.cfg.login!.password, remembered, now: this.now });
